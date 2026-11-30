@@ -22,8 +22,11 @@ import android.app.job.JobScheduler;
 import android.app.job.JobService;
 import android.content.ComponentName;
 import android.content.Context;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.IMmd;
+import android.os.IMmdMaintenanceCallback;
+import android.os.Looper;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
 import android.os.ServiceManager;
@@ -34,6 +37,9 @@ import android.util.Slog;
 import com.android.internal.annotations.VisibleForTesting;
 
 import java.time.Duration;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Schedules zram maintenance (e.g. zram writeback, zram recompression).
@@ -75,60 +81,134 @@ public class ZramMaintenance extends JobService {
     private static final boolean DEFAULT_REQUIRE_BATTERY_NOT_LOW =
             true;
 
+    private static final AtomicLong sNextRequestId = new AtomicLong();
+
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Supplier<IMmd> mGetMmd;
+    private final Executor mLookupExecutor;
+    // Accessed only on the main looper, including callbacks posted by Binder.
+    private Run mRun;
+
+    public ZramMaintenance() {
+        this(() -> IMmd.Stub.asInterface(ServiceManager.getService("mmd")),
+                task -> new Thread(task, "ZramMaintenance").start());
+    }
+
+    @VisibleForTesting
+    ZramMaintenance(Supplier<IMmd> getMmd, Executor lookupExecutor) {
+        mGetMmd = getMmd;
+        mLookupExecutor = lookupExecutor;
+    }
+
+    private final class Run extends IMmdMaintenanceCallback.Stub implements IBinder.DeathRecipient {
+        final JobParameters params;
+        final long id = sNextRequestId.incrementAndGet();
+        final boolean checkStatus;
+        IMmd mmd;
+
+        Run(JobParameters params) {
+            this.params = params;
+            checkStatus = params.getExtras().getBoolean(KEY_CHECK_STATUS);
+        }
+
+        @Override
+        public void onZramMaintenanceComplete() {
+            mHandler.post(() -> finish(this, true, false));
+        }
+
+        @Override
+        public void binderDied() {
+            mHandler.post(() -> finish(this, true, true));
+        }
+    }
+
     @Override
     public boolean onStartJob(JobParameters params) {
-        new Thread("ZramMaintenance") {
-            @Override
-            public void run() {
-                try {
-                    IBinder binder = ServiceManager.getService("mmd");
-                    IMmd mmd = IMmd.Stub.asInterface(binder);
-                    startJob(ZramMaintenance.this, params, mmd);
-                } finally {
-                    jobFinished(params, false);
-                }
+        final Run run = new Run(params);
+        mRun = run;
+        mLookupExecutor.execute(() -> {
+            final IMmd mmd = mGetMmd.get();
+            if (mmd == null) {
+                Slog.w(TAG, "binder not found");
+                mHandler.post(() -> finish(run, true, run.checkStatus));
+                return;
             }
-        }.start();
+            try {
+                if (run.checkStatus && !mmd.isZramMaintenanceSupported()) {
+                    Slog.i(TAG, "zram maintenance is not supported");
+                    mHandler.post(() -> finish(run, false, false));
+                    return;
+                }
+            } catch (RemoteException e) {
+                Slog.e(TAG, "Failed to query zram maintenance support", e);
+                mHandler.post(() -> finish(run, true, true));
+                return;
+            }
+            mHandler.post(() -> requestMaintenance(run, mmd));
+        });
         return true;
+    }
+
+    private void requestMaintenance(Run run, IMmd mmd) {
+        if (mRun != run) {
+            return;
+        }
+        try {
+            mmd.asBinder().linkToDeath(run, 0);
+            run.mmd = mmd;
+            mmd.doZramMaintenanceAsync(run.id, run);
+        } catch (RemoteException e) {
+            Slog.e(TAG, "Failed to start zram maintenance", e);
+            finish(run, true, true);
+        }
     }
 
     @Override
     public boolean onStopJob(JobParameters params) {
+        final Run run = mRun;
+        if (run == null || run.params.getCallback().asBinder() != params.getCallback().asBinder()) {
+            return false;
+        }
+        mRun = null;
+        if (run.mmd != null) {
+            run.mmd.asBinder().unlinkToDeath(run, 0);
+            try {
+                run.mmd.cancelZramMaintenance(run.id);
+            } catch (RemoteException e) {
+                Slog.e(TAG, "Failed to cancel zram maintenance", e);
+            }
+        }
+        if (params.getStopReason() != JobParameters.STOP_REASON_CANCELLED_BY_APP
+                && params.getStopReason() != JobParameters.STOP_REASON_USER) {
+            scheduleNextRun(run.mmd == null && run.checkStatus);
+        }
         return false;
     }
 
-    /**
-     * This is public to test ZramMaintenance logic.
-     *
-     * <p>
-     * We need to pass mmd as parameter because we can't mock "IMmd.Stub.asInterface".
-     *
-     * <p>
-     * Since IMmd.isZramMaintenanceSupported() is blocking call, this method should be executed on
-     * a worker thread.
-     */
-    @VisibleForTesting
-    public static void startJob(Context context, JobParameters params, IMmd mmd) {
-        boolean checkStatus = params.getExtras().getBoolean(KEY_CHECK_STATUS);
-        if (mmd != null) {
-            try {
-                if (checkStatus && !mmd.isZramMaintenanceSupported()) {
-                    Slog.i(TAG, "zram maintenance is not supported");
-                    return;
-                }
-                // Status check is required before the first doZramMaintenanceAsync() call once.
-                checkStatus = false;
-
-                mmd.doZramMaintenanceAsync();
-            } catch (RemoteException e) {
-                Slog.e(TAG, "Failed to binder call to mmd", e);
-            }
-        } else {
-            Slog.w(TAG, "binder not found");
+    private void finish(Run run, boolean scheduleNext, boolean checkStatus) {
+        if (mRun != run) {
+            return;
         }
-        Duration delay = Duration.ofSeconds(getLongProperty(PERIODIC_DELAY_SECONDS_PROP,
-                DEFAULT_PERIODIC_DELAY_SECONDS));
-        scheduleZramMaintenance(context, delay, checkStatus);
+        mRun = null;
+        if (run.mmd != null) {
+            run.mmd.asBinder().unlinkToDeath(run, 0);
+        }
+        jobFinished(run.params, false);
+        if (scheduleNext) {
+            scheduleNextRun(checkStatus);
+        }
+    }
+
+    private void scheduleNextRun(boolean checkStatus) {
+        // Both the jobFinished message and the onStopJob acknowledgement run on the main
+        // looper. Schedule after they retire the old job ID, not while it is still running.
+        mHandler.post(() -> {
+            if (mRun == null) {
+                Duration delay = Duration.ofSeconds(getLongProperty(PERIODIC_DELAY_SECONDS_PROP,
+                        DEFAULT_PERIODIC_DELAY_SECONDS));
+                scheduleZramMaintenance(this, delay, checkStatus);
+            }
+        });
     }
 
     /**

@@ -644,6 +644,23 @@ public class NotificationStackScrollLayoutTest extends SysuiTestCase {
     }
 
     @Test
+    @DisableSceneContainer
+    public void testSetExpandedHeight_appearingCalculatesFractionOnceForStack() {
+        final float height = mStackScroller.getMinExpansionHeight() + 1f;
+        mAmbientState.setExpansionFraction(0.5f);
+        final List<Float> reportedFractions = new ArrayList<>();
+        mStackScroller.addOnExpandedHeightChangedListener(
+                (expandedHeight, appear) -> reportedFractions.add(appear));
+
+        mStackScroller.setExpandedHeight(height);
+
+        // One calculation for stack geometry and one for the expanded-height listener.
+        verify(mStackScroller, times(2)).calculateAppearFraction(height);
+        assertThat(mAmbientState.getAppearFraction()).isEqualTo(0.5f);
+        assertThat(reportedFractions).containsExactly(0.5f);
+    }
+
+    @Test
     public void testAppearFractionCalculationIsNotNegativeWhenShelfBecomesSmaller() {
         // this situation might occur if status bar height is defined in pixels while shelf height
         // in dp and screen density changes - appear start position

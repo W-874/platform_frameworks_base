@@ -1977,8 +1977,9 @@ public class NotificationStackScrollLayout
         }
         int stackHeight;
         float translationY;
-        float appearFraction = 1.0f;
-        boolean appearing = calculateAppearFraction(height) < 1;
+        final float calculatedAppearFraction = calculateAppearFraction(height);
+        final boolean appearing = calculatedAppearFraction < 1;
+        final float appearFraction = appearing ? calculatedAppearFraction : 1.0f;
         if (!appearing) {
             translationY = 0;
             if (mShouldShowShelfOnly) {
@@ -2002,7 +2003,6 @@ public class NotificationStackScrollLayout
                 stackHeight = (int) (skipHeightUpdate ? mExpandedHeight : height);
             }
         } else {
-            appearFraction = calculateAppearFraction(height);
             if (appearFraction >= 0) {
                 translationY = NotificationUtils.interpolate(getExpandTranslationStart(), 0,
                         appearFraction);

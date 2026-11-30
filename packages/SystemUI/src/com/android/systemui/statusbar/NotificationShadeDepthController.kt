@@ -608,6 +608,7 @@ constructor(
         val surface = root.viewRootImpl?.surfaceControl
         if (surface?.isValid == true) {
             transaction.setBackgroundBlurRadius(surface, 0)
+            blurUtils.invalidateBlurState()
         }
     }
 
@@ -676,9 +677,6 @@ constructor(
     }
 
     private fun scheduleUpdate() {
-        val (blur, zoomOutFromShadeRadius) = computeBlurAndZoomOut()
-        zoomOutCalculatedFromShadeRadius = zoomOutFromShadeRadius
-
         // Do not blur or zoom out the wallpaper if the blurred wallpaper is not supported.
         if (!windowRootViewBlurInteractor.isBlurredWallpaperOnShadeSupported) {
             return
@@ -686,6 +684,8 @@ constructor(
 
         if (Flags.bouncerUiRevamp() || Flags.glanceableHubBlurredBackground()) {
             if (windowRootViewBlurInteractor.isBlurCurrentlySupported.value) {
+                val (blur, zoomOutFromShadeRadius) = computeBlurAndZoomOut()
+                zoomOutCalculatedFromShadeRadius = zoomOutFromShadeRadius
                 updateScheduled =
                     windowRootViewBlurInteractor.requestBlurForShade(
                         blur,
@@ -693,6 +693,7 @@ constructor(
                     )
                 return
             }
+            zoomOutCalculatedFromShadeRadius = computeBlurAndZoomOut().second
             // When blur is not supported, zoom out still needs to happen when scheduleUpdate
             // is invoked and a separate frame callback has to be wired-up to support that.
             if (!updateScheduled) {
@@ -705,6 +706,7 @@ constructor(
             return
         }
         updateScheduled = true
+        val (blur, _) = computeBlurAndZoomOut()
         blurUtils.prepareBlur(blur)
         choreographer.postFrameCallback(updateBlurCallback)
     }

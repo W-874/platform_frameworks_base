@@ -76,6 +76,7 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.junit.MockitoJUnit
 import org.mockito.kotlin.atLeastOnce
+import org.mockito.kotlin.times
 
 @RunWith(AndroidJUnit4::class)
 @RunWithLooper
@@ -323,6 +324,23 @@ class NotificationShadeDepthControllerTest : SysuiTestCase() {
             ShadeExpansionChangeEvent(fraction = 1f, expanded = true, tracking = false)
         )
         notificationShadeDepthController.updateBlurCallback.doFrame(0)
+    }
+
+    @Test
+    @DisableFlags(Flags.FLAG_BOUNCER_UI_REVAMP, Flags.FLAG_GLANCEABLE_HUB_BLURRED_BACKGROUND)
+    fun shadeUpdatesInOneFrame_computeOnlyOnceBeforeFrameAndApplyLatestValue() {
+        notificationShadeDepthController.transitionToFullShadeProgress = 0.2f
+        notificationShadeDepthController.transitionToFullShadeProgress = 0.4f
+
+        verify(choreographer)
+            .postFrameCallback(eq(notificationShadeDepthController.updateBlurCallback))
+        verify(blurUtils).prepareBlur(30)
+        verify(blurUtils).supportsBlursOnWindows()
+
+        notificationShadeDepthController.updateBlurCallback.doFrame(0)
+
+        verify(blurUtils).applyBlur(eq(viewRootImpl), eq(60), eq(false), anyFloat())
+        verify(blurUtils, times(2)).supportsBlursOnWindows()
     }
 
     @Test

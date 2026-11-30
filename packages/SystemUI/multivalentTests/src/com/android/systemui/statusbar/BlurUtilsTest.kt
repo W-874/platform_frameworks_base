@@ -17,15 +17,20 @@
 package com.android.systemui.statusbar
 
 import android.content.res.Resources
+import android.graphics.PixelFormat
+import android.platform.test.annotations.DisableFlags
 import android.view.CrossWindowBlurListeners
 import android.view.SurfaceControl
 import android.view.SyncRtSurfaceTransactionApplier
+import android.view.View
 import android.view.ViewRootImpl
+import android.view.WindowManager.LayoutParams
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SmallTest
 import com.android.systemui.SysuiTestCase
 import com.android.systemui.dump.DumpManager
 import com.android.systemui.keyguard.ui.transitions.BlurConfig
+import com.android.window.flags.Flags.FLAG_IMPROVE_FLUID_RESIZING_PERFORMANCE
 import com.google.common.truth.Truth.assertThat
 import junit.framework.TestCase.assertEquals
 import org.junit.Before
@@ -37,6 +42,7 @@ import org.mockito.Captor
 import org.mockito.Mock
 import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.MockitoAnnotations
@@ -51,6 +57,11 @@ class BlurUtilsTest : SysuiTestCase() {
     @Mock lateinit var resources: Resources
     @Mock lateinit var syncRTTransactionApplier: SyncRtSurfaceTransactionApplier
     @Mock lateinit var transaction: SurfaceControl.Transaction
+    @Mock lateinit var shadeRoot: ViewRootImpl
+    @Mock lateinit var shadeSurface: SurfaceControl
+    @Mock lateinit var shadeView: View
+    @Captor
+    private lateinit var surfaceCallback: ArgumentCaptor<ViewRootImpl.SurfaceChangedCallback>
     @Captor
     private lateinit var captor: ArgumentCaptor<SyncRtSurfaceTransactionApplier.SurfaceParams>
     private lateinit var blurUtils: TestableBlurUtils
@@ -59,6 +70,16 @@ class BlurUtilsTest : SysuiTestCase() {
     fun setup() {
         MockitoAnnotations.initMocks(this)
         blurUtils = TestableBlurUtils()
+        `when`(shadeRoot.view).thenReturn(shadeView)
+        `when`(shadeRoot.surfaceControl).thenReturn(shadeSurface)
+        `when`(shadeSurface.isValid).thenReturn(true)
+        `when`(shadeView.isHardwareAccelerated).thenReturn(true)
+        `when`(shadeView.layoutParams).thenReturn(
+            LayoutParams().apply {
+                type = LayoutParams.TYPE_NOTIFICATION_SHADE
+                format = PixelFormat.TRANSLUCENT
+            }
+        )
     }
 
     @Test
@@ -125,6 +146,57 @@ class BlurUtilsTest : SysuiTestCase() {
         verify(syncRTTransactionApplier).scheduleApply(captor.capture())
         SyncRtSurfaceTransactionApplier.applyParams(transaction, captor.value, tmpFloatArray)
         verify(transaction).setEarlyWakeupEnd(ArgumentMatchers.any())
+    }
+
+    @Test
+    @DisableFlags(FLAG_IMPROVE_FLUID_RESIZING_PERFORMANCE)
+    fun testApplyBlur_sameShadeStateSkipsRenderTransaction() {
+        blurUtils.applyBlur(shadeRoot, 10, false, 0.99f)
+        blurUtils.applyBlur(shadeRoot, 10, false, 0.99f)
+
+        verify(syncRTTransactionApplier).scheduleApply(captor.capture())
+        verify(shadeRoot).notifyRendererForGpuLoadUp("applyBlur")
+    }
+
+    @Test
+    @DisableFlags(FLAG_IMPROVE_FLUID_RESIZING_PERFORMANCE)
+    fun testApplyBlur_unchangedRadiusDoesNotSkipScaleOrOpaqueChange() {
+        blurUtils.applyBlur(shadeRoot, 10, false, 0.99f)
+        blurUtils.applyBlur(shadeRoot, 10, false, 0.98f)
+        blurUtils.applyBlur(shadeRoot, 10, true, 0.98f)
+
+        verify(syncRTTransactionApplier, times(3)).scheduleApply(captor.capture())
+        assertThat(captor.allValues[1].backgroundBlurScale).isEqualTo(0.98f)
+        assertThat(captor.allValues[2].opaque).isTrue()
+    }
+
+    @Test
+    @DisableFlags(FLAG_IMPROVE_FLUID_RESIZING_PERFORMANCE)
+    fun testApplyBlur_replacedSurfaceReappliesEvenWhenWrapperAndStateAreUnchanged() {
+        blurUtils.applyBlur(shadeRoot, 10, true)
+        verify(shadeRoot).addSurfaceChangedCallback(surfaceCallback.capture())
+        surfaceCallback.value.surfaceReplaced(transaction)
+
+        blurUtils.applyBlur(shadeRoot, 10, true)
+
+        verify(syncRTTransactionApplier, times(2)).scheduleApply(captor.capture())
+        assertThat(captor.value.surface).isSameInstanceAs(shadeSurface)
+        assertThat(captor.value.opaque).isTrue()
+        assertEquals(10, captor.value.backgroundBlurRadius)
+    }
+
+    @Test
+    @DisableFlags(FLAG_IMPROVE_FLUID_RESIZING_PERFORMANCE)
+    fun testApplyBlur_differentRootReappliesUnchangedState() {
+        blurUtils.applyBlur(shadeRoot, 10, false)
+        val newRoot = mock(ViewRootImpl::class.java)
+        `when`(newRoot.surfaceControl).thenReturn(shadeSurface)
+        `when`(newRoot.view).thenReturn(shadeView)
+        blurUtils.applyBlur(newRoot, 10, false)
+
+        verify(shadeRoot).removeSurfaceChangedCallback(ArgumentMatchers.any())
+        verify(syncRTTransactionApplier, times(2)).scheduleApply(captor.capture())
+        assertEquals(10, captor.value.backgroundBlurRadius)
     }
 
     inner class TestableBlurUtils :

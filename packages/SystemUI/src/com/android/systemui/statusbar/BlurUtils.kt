@@ -19,6 +19,7 @@ package com.android.systemui.statusbar
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.res.Resources
+import android.graphics.PixelFormat
 import android.gui.EarlyWakeupInfo
 import android.os.Binder
 import android.os.Build
@@ -33,6 +34,7 @@ import android.view.CrossWindowBlurListeners.CROSS_WINDOW_BLUR_SUPPORTED
 import android.view.SurfaceControl
 import android.view.SyncRtSurfaceTransactionApplier
 import android.view.ViewRootImpl
+import android.view.WindowManager.LayoutParams
 import androidx.annotation.VisibleForTesting
 import com.android.systemui.Dumpable
 import com.android.systemui.Flags
@@ -41,6 +43,7 @@ import com.android.systemui.dagger.qualifiers.Main
 import com.android.systemui.dump.DumpManager
 import com.android.systemui.keyguard.ui.transitions.BlurConfig
 import com.android.systemui.res.R
+import com.android.window.flags.Flags.improveFluidResizingPerformance
 import java.io.PrintWriter
 import javax.inject.Inject
 
@@ -63,6 +66,21 @@ constructor(
 
     private var lastAppliedBlur = 0
     private var lastTargetViewRootImpl: ViewRootImpl? = null
+    private var lastScheduledSurface: SurfaceControl? = null
+    private var lastScheduledWithBlur = false
+    private var lastScheduledScale = 1f
+    private var lastScheduledOpaque = false
+
+    // ViewRootImpl can replace or reuse the layer without changing its SurfaceControl wrapper.
+    private val surfaceChangedCallback =
+        object : ViewRootImpl.SurfaceChangedCallback {
+            override fun surfaceCreated(t: SurfaceControl.Transaction) = invalidateBlurState()
+
+            override fun surfaceReplaced(t: SurfaceControl.Transaction) = invalidateBlurState()
+
+            override fun surfaceDestroyed() = invalidateBlurState()
+        }
+
     private var _transactionApplier = SyncRtSurfaceTransactionApplier(null)
     @VisibleForTesting
     open val transactionApplier: SyncRtSurfaceTransactionApplier
@@ -138,13 +156,25 @@ constructor(
      * @param scale blur scale effect relative to 1.0
      */
     fun applyBlur(viewRootImpl: ViewRootImpl?, radius: Int, opaque: Boolean, scale: Float = 1.0f) {
-        if (viewRootImpl == null || !viewRootImpl.surfaceControl.isValid) {
+        val surface = viewRootImpl?.surfaceControl
+        if (viewRootImpl == null || surface == null || !surface.isValid) {
+            invalidateBlurState()
             return
         }
         updateTransactionApplier(viewRootImpl)
-        val builder =
-            SyncRtSurfaceTransactionApplier.SurfaceParams.Builder(viewRootImpl.surfaceControl)
-        if (shouldBlur(radius)) {
+        val includeBlur = shouldBlur(radius)
+        if (
+            surface === lastScheduledSurface &&
+                opaque == lastScheduledOpaque &&
+                includeBlur == lastScheduledWithBlur &&
+                (!includeBlur || (radius == lastAppliedBlur && scale == lastScheduledScale)) &&
+                canSkipShadeTransaction(viewRootImpl)
+        ) {
+            return
+        }
+
+        val builder = SyncRtSurfaceTransactionApplier.SurfaceParams.Builder(surface)
+        if (includeBlur) {
             builder.withBackgroundBlurRadius(radius)
             builder.withBackgroundBlurScale(scale)
             if (lastAppliedBlur == 0 && radius != 0) {
@@ -167,12 +197,40 @@ constructor(
         }
         builder.withOpaque(opaque)
         transactionApplier.scheduleApply(builder.build())
+        lastScheduledSurface = surface
+        lastScheduledWithBlur = includeBlur
+        lastScheduledScale = scale
+        lastScheduledOpaque = opaque
+    }
+
+    /** Invalidates deduplication when the surface or an external transaction changes blur state. */
+    internal fun invalidateBlurState() {
+        lastScheduledSurface = null
+    }
+
+    private fun canSkipShadeTransaction(viewRootImpl: ViewRootImpl): Boolean {
+        val view = viewRootImpl.view ?: return false
+        val params = view.layoutParams as? LayoutParams ?: return false
+        val insets = params.surfaceInsets
+        // Only cache the shade's fixed translucent window. Relayout can independently write
+        // opacity for inset windows, and fluid resizing can change it on an existing surface.
+        return params.type == LayoutParams.TYPE_NOTIFICATION_SHADE &&
+            params.format == PixelFormat.TRANSLUCENT &&
+            insets.left == 0 &&
+            insets.top == 0 &&
+            insets.right == 0 &&
+            insets.bottom == 0 &&
+            !improveFluidResizingPerformance() &&
+            view.isHardwareAccelerated
     }
 
     private fun updateTransactionApplier(viewRootImpl: ViewRootImpl) {
-        if (lastTargetViewRootImpl == viewRootImpl) return
+        if (lastTargetViewRootImpl === viewRootImpl) return
+        lastTargetViewRootImpl?.removeSurfaceChangedCallback(surfaceChangedCallback)
+        invalidateBlurState()
         _transactionApplier = SyncRtSurfaceTransactionApplier(viewRootImpl.view)
         lastTargetViewRootImpl = viewRootImpl
+        viewRootImpl.addSurfaceChangedCallback(surfaceChangedCallback)
     }
 
     private fun v(verboseLog: String) {

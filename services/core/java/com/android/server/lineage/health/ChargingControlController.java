@@ -34,7 +34,6 @@ import android.provider.Settings;
 
 import vendor.lineage.health.IChargingControl;
 
-import static com.android.internal.lineage.health.HealthInterface.MODE_NONE;
 import static com.android.internal.lineage.health.HealthInterface.MODE_AUTO;
 import static com.android.internal.lineage.health.HealthInterface.MODE_MANUAL;
 import static com.android.internal.lineage.health.HealthInterface.MODE_LIMIT;
@@ -78,19 +77,20 @@ public class ChargingControlController extends LineageHealthFeature {
     private Toggle mToggle;
 
     public ChargingControlController(Context context, Handler handler) {
-        super(context, handler);
-
-        mContentResolver = mContext.getContentResolver();
-        mChargingControl = IChargingControl.Stub.asInterface(
+        this(context, handler, IChargingControl.Stub.asInterface(
                 ServiceManager.waitForDeclaredService(
-                        IChargingControl.DESCRIPTOR + "/default"));
+                        IChargingControl.DESCRIPTOR + "/default")));
+    }
+
+    ChargingControlController(Context context, Handler handler, IChargingControl chargingControl) {
+        super(context, handler);
+        mContentResolver = mContext.getContentResolver();
+        mChargingControl = chargingControl;
 
         if (mChargingControl == null) {
             Log.i(TAG, "Lineage Health HAL not found");
             return;
         }
-
-        mChargingNotification = new ChargingControlNotification(context, this);
 
         mDefaultEnabled = mContext.getResources().getBoolean(
                 R.bool.config_chargingControlEnabled);
@@ -108,23 +108,32 @@ public class ChargingControlController extends LineageHealthFeature {
         mLimit = new Limit(mChargingControl, mContext);
         mToggle = new Toggle(mChargingControl, mContext);
 
-        mCurrentProvider = getProviderForMode(getMode());
-        if (mCurrentProvider == null) {
-            if (mLimit.isSupported()) {
-                mCurrentProvider = mLimit;
-            } else if (mToggle.isSupported()) {
-                mCurrentProvider = mToggle;
-            } else if (mDeadline.isSupported()) {
-                mCurrentProvider = mDeadline;
-            } else {
-                Log.wtf(TAG, "No charging control provider is supported");
+        ChargingControlProvider defaultProvider = getProviderForMode(mDefaultMode);
+        if (defaultProvider == null) {
+            // Prefer the limit mode when possible, otherwise use the deadline provider in auto.
+            mDefaultMode = MODE_LIMIT;
+            defaultProvider = getProviderForMode(mDefaultMode);
+            if (defaultProvider == null) {
+                mDefaultMode = MODE_AUTO;
+                defaultProvider = getProviderForMode(mDefaultMode);
             }
         }
+        if (defaultProvider == null) {
+            Log.w(TAG, "No charging control provider is supported");
+            return;
+        }
+
+        final int mode = getMode();
+        mCurrentProvider = mode == mDefaultMode ? defaultProvider : getProviderForMode(mode);
+        if (mCurrentProvider == null) {
+            mCurrentProvider = defaultProvider;
+        }
+        mChargingNotification = new ChargingControlNotification(context, this);
     }
 
     @Override
     public boolean isSupported() {
-        return mChargingControl != null;
+        return mCurrentProvider != null;
     }
 
     public boolean isEnabled() {
@@ -133,6 +142,9 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean setEnabled(boolean enabled) {
+        if (!isSupported()) {
+            return false;
+        }
         putBoolean(Settings.System.CHARGING_CONTROL_ENABLED, enabled);
         return true;
     }
@@ -144,22 +156,21 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean setMode(int mode) {
-        if (mode < MODE_NONE || mode > MODE_LIMIT) {
+        if (!isSupported()) {
             return false;
         }
 
-        mCurrentProvider = getProviderForMode(mode);
-
-        if (mCurrentProvider == null) {
+        final ChargingControlProvider provider = getProviderForMode(mode);
+        if (provider == null) {
             return false;
         }
-
+        mCurrentProvider = provider;
         putInt(Settings.System.CHARGING_CONTROL_MODE, mode);
         return true;
     }
 
     ChargingControlProvider getProviderForMode(int mode) {
-        if (mode < MODE_NONE || mode > MODE_LIMIT) {
+        if (mChargingControl == null) {
             return null;
         }
 
@@ -192,7 +203,7 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean setStartTime(int time) {
-        if (time < 0 || time > 24 * 60 * 60) {
+        if (!isSupported() || time < 0 || time > 24 * 60 * 60) {
             return false;
         }
 
@@ -207,7 +218,7 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean setTargetTime(int time) {
-        if (time < 0 || time > 24 * 60 * 60) {
+        if (!isSupported() || time < 0 || time > 24 * 60 * 60) {
             return false;
         }
 
@@ -222,7 +233,7 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean setLimit(int limit) {
-        if (limit < 0 || limit > 100) {
+        if (!isSupported() || limit < 0 || limit > 100) {
             return false;
         }
 
@@ -268,7 +279,7 @@ public class ChargingControlController extends LineageHealthFeature {
 
     @Override
     public void onStart() {
-        if (mChargingControl == null) {
+        if (!isSupported()) {
             return;
         }
 
@@ -512,6 +523,10 @@ public class ChargingControlController extends LineageHealthFeature {
     @Override
     public void dump(PrintWriter pw) {
         pw.println();
+        if (!isSupported()) {
+            pw.println("Charging control unavailable");
+            return;
+        }
         pw.println("ChargingControlController Configuration:");
         pw.println("  Enabled: " + isEnabled());
         pw.println("  Mode: " + getMode());

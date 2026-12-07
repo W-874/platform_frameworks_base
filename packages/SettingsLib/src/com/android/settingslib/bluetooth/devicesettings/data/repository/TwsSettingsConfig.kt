@@ -21,17 +21,17 @@ import com.android.settingslib.bluetooth.devicesettings.DeviceSettingItem
 import com.android.settingslib.bluetooth.devicesettings.DeviceSettingsConfig
 import com.android.settingslib.bluetooth.devicesettings.data.repository.DeviceSettingServiceConnection.EndPoint
 
-internal const val BTHELPER_PACKAGE = "com.android.bluetooth.bthelper"
-internal val BTHELPER_CONFIG_ENDPOINT = EndPoint(
-    BTHELPER_PACKAGE,
-    "$BTHELPER_PACKAGE.BtHelperDeviceSettingsConfigService",
-    "$BTHELPER_PACKAGE.action.DEVICE_SETTINGS_CONFIG",
+internal const val TWS_PACKAGE = "org.uwuaosp.twsspace"
+internal val TWS_CONFIG_ENDPOINT = EndPoint(
+    TWS_PACKAGE,
+    "$TWS_PACKAGE.settings.TwsDeviceSettingsConfigService",
+    "$TWS_PACKAGE.action.DEVICE_SETTINGS_CONFIG",
     false,
 )
-private const val BTHELPER_PROVIDER_CLASS = "$BTHELPER_PACKAGE.BtHelperDeviceSettingsProviderService"
-private const val BTHELPER_PROVIDER_ACTION = "$BTHELPER_PACKAGE.action.DEVICE_SETTINGS_PROVIDER"
-internal val BTHELPER_PROVIDER_ENDPOINT = EndPoint(
-    BTHELPER_PACKAGE, BTHELPER_PROVIDER_CLASS, BTHELPER_PROVIDER_ACTION, false,
+private const val TWS_PROVIDER_CLASS = "$TWS_PACKAGE.settings.TwsDeviceSettingsService"
+private const val TWS_PROVIDER_ACTION = "$TWS_PACKAGE.action.DEVICE_SETTINGS_PROVIDER"
+internal val TWS_PROVIDER_ENDPOINT = EndPoint(
+    TWS_PACKAGE, TWS_PROVIDER_CLASS, TWS_PROVIDER_ACTION, false,
 )
 
 private const val PIXEL_SUPPORT_PACKAGE = "com.google.android.apps.pixel.support"
@@ -76,9 +76,9 @@ internal fun DeviceSettingsConfig.isGenericFastPairConfig(): Boolean =
             }
         } && mainContentItems.distinctBy { it.settingId }.size == mainContentItems.size
 
-internal data class BtHelperSupplement(val config: DeviceSettingsConfig, val settingIds: Set<Int>)
+internal data class TwsSupplement(val config: DeviceSettingsConfig, val settingIds: Set<Int>)
 
-internal fun DeviceSettingsConfig.withBtHelperControls(helper: DeviceSettingsConfig): BtHelperSupplement? {
+internal fun DeviceSettingsConfig.withTwsControls(helper: DeviceSettingsConfig): TwsSupplement? {
     if (helper.moreSettingsHelpItem != null) return null
     val helperGroups = helper.settingGroups.orEmpty()
     val groupOffset = settingGroups.orEmpty().size
@@ -90,7 +90,7 @@ internal fun DeviceSettingsConfig.withBtHelperControls(helper: DeviceSettingsCon
 
     for ((input, output) in listOf(helper.mainContentItems to main, helper.moreSettingsItems to more)) {
         for (item in input) {
-            // Keep the GMS layout intact. BtHelper's built-ins belong to its standalone layout.
+            // Keep the GMS layout intact. Tws's built-ins belong to its standalone layout.
             if (!item.preferenceKey.isNullOrEmpty()) continue
             if (!occupied.add(item.settingId)) return null
             if (item.settingId == DeviceSettingId.DEVICE_SETTING_ID_MORE_SETTINGS) {
@@ -99,8 +99,8 @@ internal fun DeviceSettingsConfig.withBtHelperControls(helper: DeviceSettingsCon
                 moreLink = item
                 continue
             }
-            if (item.packageName != BTHELPER_PACKAGE || item.className != BTHELPER_PROVIDER_CLASS ||
-                item.intentAction != BTHELPER_PROVIDER_ACTION) return null
+            if (item.packageName != TWS_PACKAGE || item.className != TWS_PROVIDER_CLASS ||
+                item.intentAction != TWS_PROVIDER_ACTION) return null
             val group = item.groupIndex
             if (group != null && group !in helperGroups.indices) return null
             settingIds.add(item.settingId)
@@ -122,7 +122,7 @@ internal fun DeviceSettingsConfig.withBtHelperControls(helper: DeviceSettingsCon
         if (more.isNotEmpty()) moreLink?.let(::add)
         addAll(mainContentItems.subList(mainInsertion, mainContentItems.size))
     }
-    return BtHelperSupplement(
+    return TwsSupplement(
         copy(mainContentItems = mergedMain, moreSettingsItems = more,
             settingGroups = settingGroups.orEmpty() + helperGroups),
         settingIds,

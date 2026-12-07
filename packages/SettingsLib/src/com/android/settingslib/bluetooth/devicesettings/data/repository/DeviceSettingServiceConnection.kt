@@ -118,10 +118,10 @@ class DeviceSettingServiceConnection(
         }
     }
 
-    internal data class ConfigEndpoint(val original: EndPoint, val allowsBtHelper: Boolean)
+    internal data class ConfigEndpoint(val original: EndPoint, val allowsTws: Boolean)
 
-    private data class BtHelperConfig(
-        val supplement: BtHelperSupplement,
+    private data class TwsConfig(
+        val supplement: TwsSupplement,
         val service: IDeviceSettingsProviderService,
     )
 
@@ -189,12 +189,12 @@ class DeviceSettingServiceConnection(
             }
     }
 
-    private val btHelperConfig = flow {
+    private val twsConfig = flow {
         val original = readConfig()
         if (original == null || !original.isGenericFastPairConfig()) {
             emit(null)
         } else {
-            emitAll(observeBtHelperPackage().flatMapLatest { observeBtHelperConfig(original) })
+            emitAll(observeTwsPackage().flatMapLatest { observeTwsConfig(original) })
         }
     }.flowOn(backgroundCoroutineContext)
         .shareIn(
@@ -203,7 +203,7 @@ class DeviceSettingServiceConnection(
             replay = 1,
         )
 
-    private fun observeBtHelperPackage(): Flow<Unit> = callbackFlow {
+    private fun observeTwsPackage(): Flow<Unit> = callbackFlow {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 trySend(Unit)
@@ -216,7 +216,7 @@ class DeviceSettingServiceConnection(
                 addAction(Intent.ACTION_PACKAGE_REMOVED)
                 addAction(Intent.ACTION_PACKAGE_CHANGED)
                 addDataScheme("package")
-                addDataSchemeSpecificPart(BTHELPER_PACKAGE, android.os.PatternMatcher.PATTERN_LITERAL)
+                addDataSchemeSpecificPart(TWS_PACKAGE, android.os.PatternMatcher.PATTERN_LITERAL)
             },
             Context.RECEIVER_EXPORTED,
         )
@@ -224,13 +224,13 @@ class DeviceSettingServiceConnection(
         awaitClose { context.unregisterReceiver(receiver) }
     }
 
-    private fun observeBtHelperConfig(original: DeviceSettingsConfig): Flow<BtHelperConfig?> =
+    private fun observeTwsConfig(original: DeviceSettingsConfig): Flow<TwsConfig?> =
         channelFlow {
-            val platformSigned = context.packageManager.checkSignatures("android", BTHELPER_PACKAGE) ==
+            val platformSigned = context.packageManager.checkSignatures("android", TWS_PACKAGE) ==
                 PackageManager.SIGNATURE_MATCH
             val supplement = if (platformSigned) {
-                withTimeoutOrNull(BTHELPER_TIMEOUT_MILLIS) { queryConfig(BTHELPER_CONFIG_ENDPOINT) }
-                    ?.let { original.withBtHelperControls(it) }
+                withTimeoutOrNull(TWS_TIMEOUT_MILLIS) { queryConfig(TWS_CONFIG_ENDPOINT) }
+                    ?.let { original.withTwsControls(it) }
             } else {
                 null
             }
@@ -240,10 +240,10 @@ class DeviceSettingServiceConnection(
             }
 
             val status = getService(
-                checkNotNull(BTHELPER_PROVIDER_ENDPOINT.toIntent()),
+                checkNotNull(TWS_PROVIDER_ENDPOINT.toIntent()),
                 IDeviceSettingsProviderService.Stub::asInterface,
             ).stateIn(this, SharingStarted.Eagerly, ServiceConnectionStatus.Connecting)
-            if (withTimeoutOrNull(BTHELPER_TIMEOUT_MILLIS) {
+            if (withTimeoutOrNull(TWS_TIMEOUT_MILLIS) {
                     status.first { it !is ServiceConnectionStatus.Connecting }
                 } == null) {
                 send(null)
@@ -253,13 +253,13 @@ class DeviceSettingServiceConnection(
                 val enabled = try {
                     service?.serviceStatus?.enabled == true
                 } catch (e: RemoteException) {
-                    Log.w(TAG, "Cannot read BtHelper provider status", e)
+                    Log.w(TAG, "Cannot read Tws provider status", e)
                     false
                 } catch (e: RuntimeException) {
-                    Log.w(TAG, "BtHelper rejected provider status request", e)
+                    Log.w(TAG, "Tws rejected provider status request", e)
                     false
                 }
-                send(if (service != null && enabled) BtHelperConfig(supplement, service) else null)
+                send(if (service != null && enabled) TwsConfig(supplement, service) else null)
             }
         }
 
@@ -357,12 +357,12 @@ class DeviceSettingServiceConnection(
         return readConfig()
     }
 
-    internal fun observeConfigWithBtHelper(): Flow<DeviceSettingsConfig?> =
-        btHelperConfig.map { it?.supplement?.config ?: getDeviceSettingsConfig() }
+    internal fun observeConfigWithTws(): Flow<DeviceSettingsConfig?> =
+        twsConfig.map { it?.supplement?.config ?: getDeviceSettingsConfig() }
             .distinctUntilChanged()
 
-    internal fun getDeviceSettingWithBtHelper(settingId: Int): Flow<DeviceSetting?> =
-        btHelperConfig.flatMapLatest { helper ->
+    internal fun getDeviceSettingWithTws(settingId: Int): Flow<DeviceSetting?> =
+        twsConfig.flatMapLatest { helper ->
             if (helper != null && settingId in helper.supplement.settingIds) {
                 getDeviceSettingsFromService(helper.service).map { settings ->
                     settings.firstOrNull { it.settingId == settingId }
@@ -372,12 +372,12 @@ class DeviceSettingServiceConnection(
             }
         }
 
-    internal suspend fun updateDeviceSettingsWithBtHelper(
+    internal suspend fun updateDeviceSettingsWithTws(
         settingId: Int,
         state: DeviceSettingPreferenceState,
     ) {
-        if (getConfigEndpoint(cachedDevice)?.allowsBtHelper != true) return
-        val helper = btHelperConfig.first()
+        if (getConfigEndpoint(cachedDevice)?.allowsTws != true) return
+        val helper = twsConfig.first()
         if (helper != null && settingId in helper.supplement.settingIds) {
             try {
                 helper.service.updateDeviceSettings(
@@ -385,9 +385,9 @@ class DeviceSettingServiceConnection(
                     DeviceSettingState.Builder().setSettingId(settingId).setPreferenceState(state).build(),
                 )
             } catch (e: RemoteException) {
-                Log.w(TAG, "Cannot update BtHelper device setting", e)
+                Log.w(TAG, "Cannot update Tws device setting", e)
             } catch (e: SecurityException) {
-                Log.w(TAG, "BtHelper rejected device setting update", e)
+                Log.w(TAG, "Tws rejected device setting update", e)
             }
         } else {
             updateDeviceSettings(settingId, state)
@@ -605,11 +605,18 @@ class DeviceSettingServiceConnection(
             "com.google.android.gms.fastpair.ACTION_BIND_DEVICE_SETTINGS_CONFIG_PROVIDER",
             false,
         )
+        private val LEGACY_BTHELPER_CONFIG_ENDPOINT = EndPoint(
+            "com.android.bluetooth.bthelper",
+            "com.android.bluetooth.bthelper.BtHelperDeviceSettingsConfigService",
+            "com.android.bluetooth.bthelper.action.DEVICE_SETTINGS_CONFIG",
+            false,
+        )
         private val packageTag = ConfigTag(CONFIG_SERVICE_PACKAGE_NAME)
         private val classTag = ConfigTag(CONFIG_SERVICE_CLASS_NAME)
         private val actionTag = ConfigTag(CONFIG_SERVICE_INTENT_ACTION)
-        private val btHelperTag = ConfigTag("BTHELPER_DEVICE_SETTINGS")
-        private const val BTHELPER_TIMEOUT_MILLIS = 1000L
+        // Paired 183 devices retain this marker while the provider moves to uwuTWSSpace.
+        private val twsTag = ConfigTag("BTHELPER_DEVICE_SETTINGS")
+        private const val TWS_TIMEOUT_MILLIS = 1000L
 
         private class ConfigTag(name: String) {
             private val start = "<$name>"
@@ -630,12 +637,16 @@ class DeviceSettingServiceConnection(
             val packageName = packageTag.value(metadata) ?: return null
             val className = classTag.value(metadata) ?: return null
             val action = actionTag.value(metadata) ?: return null
-            val endpoint = EndPoint(packageName, className, action, false)
-            val allowsBtHelper = endpoint == GMS_CONFIG_ENDPOINT && btHelperTag.value(metadata) == "1" &&
-                btHelperTag.isUnique(metadata) && packageTag.isUnique(metadata) &&
+            val advertisedEndpoint = EndPoint(packageName, className, action, false)
+            val endpoint = if (advertisedEndpoint == LEGACY_BTHELPER_CONFIG_ENDPOINT &&
+                packageTag.isUnique(metadata) && classTag.isUnique(metadata) &&
+                actionTag.isUnique(metadata)
+            ) TWS_CONFIG_ENDPOINT else advertisedEndpoint
+            val allowsTws = endpoint == GMS_CONFIG_ENDPOINT && twsTag.value(metadata) == "1" &&
+                twsTag.isUnique(metadata) && packageTag.isUnique(metadata) &&
                 classTag.isUnique(metadata) && actionTag.isUnique(metadata) &&
                 device.bondState == BluetoothDevice.BOND_BONDED && cachedDevice.isConnected
-            return ConfigEndpoint(endpoint, allowsBtHelper)
+            return ConfigEndpoint(endpoint, allowsTws)
         }
 
         internal fun observeConfigEndpoint(

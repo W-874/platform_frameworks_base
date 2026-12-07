@@ -115,7 +115,7 @@ class DeviceSettingRepositoryImpl(
             DeviceSettingServiceConnection.getConfigEndpoint(cachedDevice)
         } ?: return null
         return connectionCache.get(ConnectionKey(cachedDevice, endpoint.original)).let { connection ->
-            if (endpoint.allowsBtHelper) connection.observeConfigWithBtHelper().first()?.toModel()
+            if (endpoint.allowsTws) connection.observeConfigWithTws().first()?.toModel()
             else connection.getDeviceSettingsConfig()?.toModel()
         }
     }
@@ -128,7 +128,7 @@ class DeviceSettingRepositoryImpl(
                 flowOf(null)
             } else {
                 val connection = connectionCache.get(ConnectionKey(cachedDevice, endpoint.original))
-                if (endpoint.allowsBtHelper) connection.observeConfigWithBtHelper()
+                if (endpoint.allowsTws) connection.observeConfigWithTws()
                 else flow { emit(connection.getDeviceSettingsConfig()) }
             }
         }
@@ -149,13 +149,13 @@ class DeviceSettingRepositoryImpl(
                 flowOf(null)
             } else {
                 val connection = connectionCache.get(ConnectionKey(cachedDevice, endpoint.original))
-                val settings = if (endpoint.allowsBtHelper) {
-                    connection.getDeviceSettingWithBtHelper(settingId)
+                val settings = if (endpoint.allowsTws) {
+                    connection.getDeviceSettingWithTws(settingId)
                 } else {
                     connection.getDeviceSetting(settingId)
                 }
                 val update: suspend (Int, DeviceSettingPreferenceState) -> Unit =
-                    if (endpoint.allowsBtHelper) connection::updateDeviceSettingsWithBtHelper
+                    if (endpoint.allowsTws) connection::updateDeviceSettingsWithTws
                     else connection::updateDeviceSettings
                 settings.map { it?.toModel(cachedDevice, update) }
                     .onStart { emit(null) }

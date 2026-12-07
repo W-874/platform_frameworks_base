@@ -135,8 +135,18 @@ class DeviceSettingRepositoryTest {
                         configService,
                     )
                 GMS_CONFIG_ACTION -> connection.onServiceConnected(intent.component!!, configService)
-                HELPER_CONFIG_ACTION -> connection.onServiceConnected(intent.component!!, helperConfigService)
-                HELPER_PROVIDER_ACTION -> connection.onServiceConnected(intent.component!!, helperProviderService)
+                HELPER_CONFIG_ACTION -> {
+                    assertThat(intent.component).isEqualTo(
+                        ComponentName(HELPER_PACKAGE, "$HELPER_PACKAGE.settings.TwsDeviceSettingsConfigService")
+                    )
+                    connection.onServiceConnected(intent.component!!, helperConfigService)
+                }
+                HELPER_PROVIDER_ACTION -> {
+                    assertThat(intent.component).isEqualTo(
+                        ComponentName(HELPER_PACKAGE, "$HELPER_PACKAGE.settings.TwsDeviceSettingsService")
+                    )
+                    connection.onServiceConnected(intent.component!!, helperProviderService)
+                }
                 SETTING_PROVIDER_SERVICE_INTENT_ACTION_1 ->
                     connection.onServiceConnected(
                         ComponentName(
@@ -276,7 +286,7 @@ class DeviceSettingRepositoryTest {
     }
 
     @Test
-    fun markedGenericConfig_preservesSupportSlotsAndExposesHelperAnc() = testScope.runTest {
+    fun markedGenericConfig_preservesSupportSlotsAndExposesTwsAnc() = testScope.runTest {
         setUpCoexistence()
         val config = underTest.getDeviceSettingsConfig(cachedDevice)!!
         val ids = getItems(config.mainItems).map { it.settingId }
@@ -306,6 +316,43 @@ class DeviceSettingRepositoryTest {
         setUpProviderService(settingProviderService2, true, listOf(DEVICE_SETTING_2))
         assertConfig(underTest.getDeviceSettingsConfig(cachedDevice)!!, richer)
         verify(helperConfigService, never()).getDeviceSettingsConfigWithOptions(any(), any(), any())
+    }
+
+    @Test
+    fun platformSignatureMismatch_returnsOriginalConfig() = testScope.runTest {
+        setUpCoexistence()
+        `when`(packageManager.checkSignatures("android", HELPER_PACKAGE))
+            .thenReturn(PackageManager.SIGNATURE_NO_MATCH)
+        assertConfig(underTest.getDeviceSettingsConfig(cachedDevice)!!, GMS_DEFAULT_CONFIG)
+        verify(helperConfigService, never()).getDeviceSettingsConfigWithOptions(any(), any(), any())
+    }
+
+    @Test
+    fun legacyDirectConfig_bindsUnifiedTwsEndpoint() {
+        `when`(bluetoothDevice.getMetadata(METADATA_KEY)).thenReturn(
+            legacyHelperMetadata().toByteArray()
+        )
+        val endpoint = DeviceSettingServiceConnection.getConfigEndpoint(cachedDevice)!!
+        assertThat(endpoint.original).isEqualTo(TWS_CONFIG_ENDPOINT)
+        assertThat(endpoint.allowsTws).isFalse()
+    }
+
+    @Test
+    fun foreignDirectConfig_preservesAdvertisedEndpoint() {
+        `when`(bluetoothDevice.getMetadata(METADATA_KEY)).thenReturn(
+            legacyHelperMetadata().replace(
+                "com.android.bluetooth.bthelper.BtHelperDeviceSettingsConfigService",
+                "com.android.bluetooth.bthelper.AnotherConfigService",
+            ).toByteArray()
+        )
+        val endpoint = DeviceSettingServiceConnection.getConfigEndpoint(cachedDevice)!!
+        assertThat(endpoint.original.toIntent()!!.component).isEqualTo(
+            ComponentName(
+                "com.android.bluetooth.bthelper",
+                "com.android.bluetooth.bthelper.AnotherConfigService",
+            )
+        )
+        assertThat(endpoint.allowsTws).isFalse()
     }
 
     @Test
@@ -698,6 +745,11 @@ class DeviceSettingRepositoryTest {
     }
 
     private companion object {
+        fun legacyHelperMetadata() =
+            "<DEVICE_SETTINGS_CONFIG_PACKAGE_NAME>com.android.bluetooth.bthelper</DEVICE_SETTINGS_CONFIG_PACKAGE_NAME>" +
+            "<DEVICE_SETTINGS_CONFIG_CLASS>com.android.bluetooth.bthelper.BtHelperDeviceSettingsConfigService</DEVICE_SETTINGS_CONFIG_CLASS>" +
+            "<DEVICE_SETTINGS_CONFIG_ACTION>com.android.bluetooth.bthelper.action.DEVICE_SETTINGS_CONFIG</DEVICE_SETTINGS_CONFIG_ACTION>"
+
         const val METADATA_KEY = DeviceSettingServiceConnection.METADATA_FAST_PAIR_CUSTOMIZED_FIELDS
         const val MARKER = "<BTHELPER_DEVICE_SETTINGS>1</BTHELPER_DEVICE_SETTINGS>"
         const val GMS_CONFIG_ACTION = "com.google.android.gms.fastpair.ACTION_BIND_DEVICE_SETTINGS_CONFIG_PROVIDER"
@@ -705,7 +757,7 @@ class DeviceSettingRepositoryTest {
             "<DEVICE_SETTINGS_CONFIG_PACKAGE_NAME>com.google.android.gms</DEVICE_SETTINGS_CONFIG_PACKAGE_NAME>" +
             "<DEVICE_SETTINGS_CONFIG_CLASS>com.google.android.gms.chimera.GmsBoundBrokerService</DEVICE_SETTINGS_CONFIG_CLASS>" +
             "<DEVICE_SETTINGS_CONFIG_ACTION>$GMS_CONFIG_ACTION</DEVICE_SETTINGS_CONFIG_ACTION>"
-        const val HELPER_PACKAGE = "com.android.bluetooth.bthelper"
+        const val HELPER_PACKAGE = "org.uwuaosp.twsspace"
         const val HELPER_CONFIG_ACTION = "$HELPER_PACKAGE.action.DEVICE_SETTINGS_CONFIG"
         const val HELPER_PROVIDER_ACTION = "$HELPER_PACKAGE.action.DEVICE_SETTINGS_PROVIDER"
         // Captured order and preference keys from the shipping Fast Pair AOSP config.
@@ -754,7 +806,7 @@ class DeviceSettingRepositoryTest {
                 DeviceSettingItem(
                     DeviceSettingId.DEVICE_SETTING_ID_ANC,
                     packageName = HELPER_PACKAGE,
-                    className = "$HELPER_PACKAGE.BtHelperDeviceSettingsProviderService",
+                    className = "$HELPER_PACKAGE.settings.TwsDeviceSettingsService",
                     intentAction = HELPER_PROVIDER_ACTION,
                 )
             ),

@@ -19,20 +19,18 @@ package com.android.systemui.qs.panels.ui.compose
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.util.fastMap
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.android.compose.animation.scene.ContentScope
 import com.android.systemui.compose.modifiers.sysuiResTag
 import com.android.systemui.grid.ui.compose.VerticalSpannedGrid
 import com.android.systemui.qs.composefragment.ui.GridAnchor
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.Tile
+import com.android.systemui.qs.panels.ui.compose.infinitegrid.rememberTileSquishinessProvider
 import com.android.systemui.qs.panels.ui.viewmodel.BounceableTileViewModel
 import com.android.systemui.qs.panels.ui.viewmodel.QuickQuickSettingsViewModel
 import com.android.systemui.qs.shared.ui.QuickSettings.Elements.toElementKey
@@ -49,13 +47,14 @@ fun ContentScope.QuickQuickSettings(
     val tileStyle by viewModel.tileStyleFlow.collectAsState()
     val circular = tileStyle.isCircular
     val columns = if (circular) QSTileStyle.CIRCULAR_QQS_COLUMNS else viewModel.columns
-    val sizedTiles = viewModel.tileViewModels.let { if (circular) it.take(columns) else it }
-    val tiles = sizedTiles.fastMap { it.tile }
-    val squishiness by viewModel.squishinessViewModel.squishiness.collectAsStateWithLifecycle()
+    val availableTiles = viewModel.tileViewModels
+    val sizedTiles =
+        if (circular) remember(availableTiles, columns) { availableTiles.take(columns) }
+        else availableTiles
+    val tiles = remember(sizedTiles) { sizedTiles.fastMap { it.tile } }
+    val squishinessProvider =
+        rememberTileSquishinessProvider(viewModel.squishinessViewModel.squishiness)
     val scope = rememberCoroutineScope()
-    // Stable lambda so the tiles can be skipped during recomposition.
-    val squishinessState = rememberUpdatedState(squishiness)
-    val squishinessProvider = remember { { squishinessState.value } }
 
     Box(modifier = modifier) {
         GridAnchor()
@@ -63,10 +62,8 @@ fun ContentScope.QuickQuickSettings(
         val bounceables =
             remember(sizedTiles) { List(sizedTiles.size) { BounceableTileViewModel() } }
         // The circular style forces every tile to a single cell.
-        val spans by
-            remember(sizedTiles, circular) {
-                derivedStateOf { sizedTiles.fastMap { if (circular) 1 else it.width } }
-            }
+        val spans =
+            remember(sizedTiles, circular) { sizedTiles.fastMap { if (circular) 1 else it.width } }
         VerticalSpannedGrid(
             columns = columns,
             columnSpacing = dimensionResource(R.dimen.qs_tile_margin_horizontal),

@@ -20,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,7 +30,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.util.fastMap
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.android.compose.animation.scene.ContentScope
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.grid.ui.compose.VerticalSpannedGrid
@@ -105,36 +103,37 @@ constructor(
                     )
                 }
             }
-        val squishiness by viewModel.squishinessViewModel.squishiness.collectAsStateWithLifecycle()
+        val squishinessProvider =
+            rememberTileSquishinessProvider(viewModel.squishinessViewModel.squishiness)
         val scope = rememberCoroutineScope()
-        // Keep the lambdas passed to the tiles stable so [Tile] can be skipped during
-        // recomposition (the squish value itself is read while drawing, not while composing).
-        val squishinessState = rememberUpdatedState(squishiness)
-        val squishinessProvider = remember { { squishinessState.value } }
         val textFeedback =
             remember(textFeedbackViewModel) { textFeedbackViewModel::requestShowFeedback }
 
         val bounceables =
             remember(sizedTiles) { List(sizedTiles.size) { BounceableTileViewModel() } }
-        val spans by remember(sizedTiles) { derivedStateOf { sizedTiles.fastMap { it.width } } }
+        val spans = remember(sizedTiles) { sizedTiles.fastMap { it.width } }
         val dualShadeMotion = LocalDualShadeMotion.current
         val rows =
-            remember(spans, columns) {
-                var row = 0
-                var used = 0
-                spans.map { span ->
-                    if (used + span > columns) {
-                        row++
-                        used = 0
+            if (dualShadeMotion != null) {
+                remember(spans, columns) {
+                    var row = 0
+                    var used = 0
+                    spans.map { span ->
+                        if (used + span > columns) {
+                            row++
+                            used = 0
+                        }
+                        val current = row
+                        used += span
+                        if (used == columns) {
+                            row++
+                            used = 0
+                        }
+                        current
                     }
-                    val current = row
-                    used += span
-                    if (used == columns) {
-                        row++
-                        used = 0
-                    }
-                    current
                 }
+            } else {
+                null
             }
         VerticalSpannedGrid(
             columns = columns,
@@ -155,10 +154,12 @@ constructor(
                 Tile(
                     tile = it.tile,
                     modifier =
-                        Modifier.dualShadePart(
-                            rank = 2f + rows[spanIndex] + column * 0.08f,
-                            key = it.tile.spec,
-                        ),
+                        if (rows == null) Modifier
+                        else
+                            Modifier.dualShadePart(
+                                rank = 2f + rows[spanIndex] + column * 0.08f,
+                                key = it.tile.spec,
+                            ),
                     // The circular style shows a label under every tile, so no tile is icon only.
                     iconOnly = !circular && iconTilesViewModel.isIconTile(it.tile.spec),
                     circular = circular,

@@ -16,9 +16,21 @@
 
 package com.android.systemui.qs.panels.ui.compose.infinitegrid
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.approachLayout
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.StateFlow
+
+// Keep the animated value out of the grid's composition reads. The tile's approach layout
+// observes it during measurement instead.
+@Composable
+internal fun rememberTileSquishinessProvider(squishiness: StateFlow<Float>): () -> Float {
+    val state = squishiness.collectAsStateWithLifecycle()
+    return remember(state) { { state.value } }
+}
 
 /**
  * Modifier to squish the vertical bounds of a composable (usually a QS tile).

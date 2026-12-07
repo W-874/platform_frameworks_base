@@ -742,6 +742,7 @@ public class ActivityManagerService extends IActivityManager.Stub
     @Nullable AppBackgroundModeController mAppBackgroundModeController;
     @Nullable AppBackgroundModeInternal mAppBackgroundModeInternal;
     OomAdjuster mOomAdjuster;
+    final AxMemoryManager mAxMemory = new AxMemoryManager(this);
     @GuardedBy("this")
     ProcessStateController mProcessStateController;
     /**
@@ -4398,6 +4399,121 @@ public class ActivityManagerService extends IActivityManager.Stub
             }
         } finally {
             Binder.restoreCallingIdentity(callingId);
+        }
+    }
+
+    long releaseAxMemoryFromShell(int minAdj, int maxCount) {
+        mContext.enforceCallingPermission(android.Manifest.permission.KILL_ALL_BACKGROUND_PROCESSES,
+                "release-memory");
+        final long token = Binder.clearCallingIdentity();
+        try {
+            return mAxMemory.releaseExplicit(minAdj, maxCount);
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    void reclaimAxMemoryForCamera(int cameraUid, long availableBytes) {
+        final int userId = UserHandle.getUserId(cameraUid);
+        final CachedAppOptimizer optimizer = getCachedAppOptimizer();
+        if (!optimizer.useCompaction()) return;
+        synchronized (mGlobalLock) {
+            synchronized (mProcLock) {
+                if (!mBooted || !mAxMemory.isEnabledForUser(userId) || !mAxMemory.isCameraScene()) {
+                    return;
+                }
+                int remaining = AxMemoryPolicy.cameraReclaimCount(mAppProfiler.getPsiMemoryLevel(),
+                        mAxMemory.mRamBytes, availableBytes);
+                if (remaining == 0) return;
+                final ProcessRecord top = getTopApp();
+                final long now = SystemClock.uptimeMillis();
+                final var lru = mProcessList.getLruProcessesLOSP();
+                // Walk oldest first, leaving activity caches and the freezer lifecycle alone.
+                for (int i = 0, size = lru.size(); i < size; i++) {
+                    final ProcessRecord app = lru.get(i);
+                    if (AxMemoryManager.isCameraReclaimCandidate(app, top, userId, cameraUid, now)
+                            && optimizer.compactApp(app, CachedAppOptimizer.CompactProfile.FULL,
+                                    CachedAppOptimizer.CompactSource.APP, false)
+                            && --remaining == 0) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    long releaseAxMemoryExplicit(int userId, int minAdj, int count) {
+        long rssKb = 0;
+        synchronized (mGlobalLock) {
+            synchronized (mProcLock) {
+                if (!mAxMemory.isEnabledForUser(userId)) return 0;
+                final ProcessRecord top = getTopApp();
+                final var candidates = AxMemoryManager.rankExplicitVictims(
+                        mProcessList.getLruProcessesLOSP(), top, userId, minAdj);
+                for (ProcessRecord app : candidates) {
+                    rssKb += Math.max(0, app.getLastRss());
+                    app.killLocked("ax memory: EXPLICIT", ApplicationExitInfo.REASON_OTHER,
+                            ApplicationExitInfo.SUBREASON_MEMORY_PRESSURE, true);
+                    if (--count == 0) break;
+                }
+            }
+        }
+        return rssKb;
+    }
+
+    void startAxPrefork(ApplicationInfo requested) {
+        final var pm = getPackageManagerInternal();
+        final int user = UserHandle.getUserId(requested.uid);
+        final ApplicationInfo info = pm.getApplicationInfo(requested.packageName, 0, SYSTEM_UID,
+                user);
+        if (info == null || info.uid != requested.uid || !info.enabled || info.isInstantApp()
+                || (info.flags & (ApplicationInfo.FLAG_STOPPED | ApplicationInfo.FLAG_PERSISTENT))
+                        != 0 || !requested.processName.equals(info.processName)) return;
+        synchronized (mGlobalLock) {
+            synchronized (mProcLock) {
+                final ProcessRecord top = getTopApp();
+                if (user != mUserController.getCurrentUserId() || !mAxMemory.canPrefork(info)
+                        || mAppProfiler.getLastMemoryLevelLocked() != 0
+                        || (top != null && AxMemoryManager.isGame(top.info))
+                        || isAppBad(info.processName, info.uid)
+                        || getProcessRecordLocked(info.processName, info.uid) != null) return;
+            }
+            final ProcessRecord app = startProcessLocked(info.processName, info, false, 0,
+                    sNullHostingRecord, ZYGOTE_POLICY_FLAG_EMPTY, false, false);
+            if (app != null) {
+                synchronized (mProcLock) {
+                    mAxMemory.onPrefork(app);
+                }
+            }
+        }
+    }
+
+    void expireAxPrefork(ProcessRecord app, long startSeq) {
+        synchronized (mGlobalLock) {
+            synchronized (mProcLock) {
+                if (app.getStartSeq() != startSeq || !app.mAxPrefork) return;
+                mAxMemory.clearPrefork(app);
+                if (mAxMemory.isEnabledForUser(app.userId)
+                        && getProcessRecordLocked(app.processName, app.uid) == app && app.getPid() > 0
+                        && !app.hasActivities() && !app.getHasStartedServices()
+                        && !app.mReceivers.isReceivingBroadcast()
+                        && app.getProcState() == ActivityManager.PROCESS_STATE_CACHED_EMPTY
+                        && app.getSetProcState() == ActivityManager.PROCESS_STATE_CACHED_EMPTY) {
+                    app.killLocked("ax prefork expired", ApplicationExitInfo.REASON_OTHER,
+                            ApplicationExitInfo.SUBREASON_TRIM_EMPTY, true);
+                } else {
+                    updateOomAdjLocked(app, OOM_ADJ_REASON_UI_VISIBILITY);
+                }
+            }
+        }
+    }
+
+    void updateAxMemoryOomAdj() {
+        synchronized (mGlobalLock) {
+            synchronized (mProcLock) {
+                mAxMemory.clearInactivePreforks();
+            }
+            updateOomAdjLocked(OOM_ADJ_REASON_UI_VISIBILITY);
         }
     }
 
@@ -9716,6 +9832,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             }
             mMemoryLimiter.onSystemReady();
             mSystemReady = true;
+            mAxMemory.systemReady();
             t.traceEnd();
         }
 
@@ -11209,6 +11326,12 @@ public class ActivityManagerService extends IActivityManager.Stub
 
     @Override
     protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
+        if (args != null && args.length == 1 && "axdragonite".equals(args[0])) {
+            mContext.enforceCallingOrSelfPermission(android.Manifest.permission.DUMP,
+                    "dump AxDragonite");
+            com.android.server.axdragonite.AxDragoniteService.dumpState(pw);
+            return;
+        }
         PriorityDump.dump(mPriorityDumper, fd, pw, args);
     }
 
@@ -14335,6 +14458,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             boolean fromBinderDied) {
         boolean restart;
         synchronized (mProcLock) {
+            mAxMemory.onDeath(app);
             if (index >= 0) {
                 removeLruProcessLocked(app);
                 ProcessList.remove(pid);
@@ -18076,6 +18200,16 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         @Override
+        public void onAxTopActivity(ApplicationInfo info, boolean home) {
+            mAxMemory.onTopActivity(info, home);
+        }
+
+        @Override
+        public void onAxTaskRemoved(int uid, String packageName) {
+            mAxMemory.onTaskRemoved(uid, packageName);
+        }
+
+        @Override
         public void trimApplications() {
             ActivityManagerService.this.trimApplications(true, OOM_ADJ_REASON_ACTIVITY);
         }
@@ -21301,6 +21435,18 @@ public class ActivityManagerService extends IActivityManager.Stub
     @Override
     public void unregisterAnrWarningListener(IAnrWarningCallback callback) {
         mAnrWarningController.unregisterAnrWarningListener(Binder.getCallingUid(), callback);
+    }
+
+    @Override
+    public void setAxDragoniteScene(IBinder owner, int scene, boolean active, long eventUptime) {
+        final boolean launcher = mAtmInternal != null
+                && mAtmInternal.isCallerRecents(Binder.getCallingUid())
+                && (scene == com.android.internal.dragonite.AxDragonite.QUICK_SWITCH
+                    || scene == com.android.internal.dragonite.AxDragonite.LAUNCHER_ANIMATION);
+        if (!launcher && checkCallingPermission(android.Manifest.permission.DEVICE_POWER)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        com.android.server.axdragonite.AxDragoniteService.requestClient(
+                owner, scene, Binder.getCallingPid(), active, eventUptime);
     }
 
     /** Notifies the app about a potential ANR. */

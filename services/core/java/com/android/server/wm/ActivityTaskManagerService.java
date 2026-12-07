@@ -5963,6 +5963,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 
         updateResumedAppTrace(r);
         mLastResumedActivity = r;
+        mAmInternal.onAxTopActivity(r.info.applicationInfo, r.isActivityTypeHome());
 
         // Don't take focus when transient launching. We don't want the app to know anything
         // until we've committed to the gesture. The focus will be transferred at the end of
@@ -5993,6 +5994,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
     void wakeIfNeededLocked() {
         if (!mSleeping) return;
         mSleeping = false;
+        mTaskSupervisor.updateDragoniteTopGame();
         try (var unused = mActivityStateUpdater.startBatchSession()) {
             FrameworkStatsLog.write(FrameworkStatsLog.ACTIVITY_MANAGER_SLEEP_STATE_CHANGED,
                     FrameworkStatsLog.ACTIVITY_MANAGER_SLEEP_STATE_CHANGED__STATE__AWAKE);
@@ -6011,6 +6013,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
     void sleepIfNeededLocked() {
         if (mRootWindowContainer.hasAwakeDisplay() || mSleeping) return;
         mSleeping = true;
+        mTaskSupervisor.updateDragoniteTopGame();
         try (var unused = mActivityStateUpdater.startBatchSession()) {
             FrameworkStatsLog.write(FrameworkStatsLog.ACTIVITY_MANAGER_SLEEP_STATE_CHANGED,
                     FrameworkStatsLog.ACTIVITY_MANAGER_SLEEP_STATE_CHANGED__STATE__ASLEEP);

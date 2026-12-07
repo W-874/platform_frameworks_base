@@ -147,6 +147,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mock;
@@ -166,6 +167,13 @@ public class JobSchedulerServiceTest {
     private static final int TEST_UID = 10123;
     private static final String TEST_NAMESPACE = "JobSchedulerServiceTest";
     private static final int TEST_MAX_JOBS_PER_APP = 5;
+    private static final String REMOVED_PACKAGE = "com.example.removed";
+    private static final ComponentName REMOVED_SERVICE = new ComponentName(
+            REMOVED_PACKAGE, REMOVED_PACKAGE + ".LegacyJobService");
+    private static final int REMOVED_JOB_ID = 17;
+    private static final int REMOVED_APP_UID = TEST_UID + 2;
+    private static final String MIGRATION_RULE = REMOVED_SERVICE.flattenToShortString()
+            + ",0," + REMOVED_JOB_ID;
     private static final String TEST_PCC_PACKAGE = "com.example.pcc";
     private static final ComponentName TEST_PCC_COMPONENT =
             new ComponentName(TEST_PCC_PACKAGE, "PccJobService");
@@ -191,6 +199,9 @@ public class JobSchedulerServiceTest {
 
     @Rule
     public final CheckFlagsRule mCheckFlagsRule = DeviceFlagsValueProvider.createCheckFlagsRule();
+
+    @Rule
+    public final TemporaryFolder mJobStoreFolder = new TemporaryFolder();
 
     private ChargingPolicyChangeListener mChargingPolicyChangeListener;
 
@@ -291,6 +302,7 @@ public class JobSchedulerServiceTest {
         doReturn(mock(PlatformCompat.class))
                 .when(() -> ServiceManager.getService(Context.PLATFORM_COMPAT_SERVICE));
 
+        when(mContext.getFilesDir()).thenReturn(mJobStoreFolder.getRoot());
         mJobStore = JobStore.initAndGetForTesting(mContext, mContext.getFilesDir());
         mService = new TestJobSchedulerService(mContext, TEST_MAX_JOBS_PER_APP, mJobStore,
                 mMockPerfettoTracer);
@@ -317,6 +329,68 @@ public class JobSchedulerServiceTest {
         if (mMockingSession != null) {
             mMockingSession.finishMocking();
         }
+    }
+
+    @Test
+    public void testCancelConfiguredOrphanedJobsOnlyRemovesMatchingOrphan() {
+        final JobStatus orphan = addPersistedJob(REMOVED_JOB_ID, REMOVED_SERVICE,
+                REMOVED_APP_UID, null);
+        final JobStatus otherService = addPersistedJob(REMOVED_JOB_ID,
+                new ComponentName(REMOVED_PACKAGE, REMOVED_PACKAGE + ".OtherJobService"),
+                TEST_UID + 1, null);
+        final JobStatus otherId = addPersistedJob(REMOVED_JOB_ID + 1, REMOVED_SERVICE,
+                REMOVED_APP_UID, null);
+        final JobStatus otherNamespace = addPersistedJob(REMOVED_JOB_ID, REMOVED_SERVICE,
+                REMOVED_APP_UID, TEST_NAMESPACE);
+        final JobStatus otherUser = addPersistedJob(REMOVED_JOB_ID, REMOVED_SERVICE,
+                UserHandle.getUid(10, REMOVED_APP_UID), null);
+        mJobStore.writeStatusToDiskForTesting();
+
+        mService.cancelConfiguredOrphanedJobs(new String[]{MIGRATION_RULE});
+
+        assertFalse(mJobStore.containsJob(orphan));
+        assertTrue(mJobStore.waitForWriteToCompleteForTesting(5_000L));
+        final JobStore.JobSet restored = new JobStore.JobSet();
+        mJobStore.readJobMapFromDisk(restored, true);
+        assertEquals(4, restored.size());
+        assertNull(restored.get(orphan.getUid(), orphan.getNamespace(), orphan.getJobId()));
+        for (JobStatus kept : new JobStatus[]{otherService, otherId, otherNamespace, otherUser}) {
+            assertTrue(mJobStore.containsJob(kept));
+            assertNotNull(restored.get(kept.getUid(), kept.getNamespace(), kept.getJobId()));
+        }
+    }
+
+    @Test
+    public void testCancelConfiguredOrphanedJobsRetainsKnownPackage() {
+        final JobStatus job = addPersistedJob(REMOVED_JOB_ID, REMOVED_SERVICE,
+                REMOVED_APP_UID, null);
+        when(mPackageManagerInternal.getPackageStateInternal(REMOVED_PACKAGE))
+                .thenReturn(mock(PackageStateInternal.class));
+
+        mService.cancelConfiguredOrphanedJobs(new String[]{MIGRATION_RULE});
+
+        assertTrue(mJobStore.containsJob(job));
+    }
+
+    @Test
+    public void testCancelConfiguredOrphanedJobsRetainsJobWithoutValidRule() {
+        final JobStatus job = addPersistedJob(REMOVED_JOB_ID, REMOVED_SERVICE,
+                REMOVED_APP_UID, null);
+
+        mService.cancelConfiguredOrphanedJobs(new String[0]);
+        assertTrue(mJobStore.containsJob(job));
+        mService.cancelConfiguredOrphanedJobs(new String[]{MIGRATION_RULE + ",extra"});
+
+        assertTrue(mJobStore.containsJob(job));
+    }
+
+    private JobStatus addPersistedJob(int id, ComponentName service, int uid, String namespace) {
+        final JobStatus job = JobStatus.createFromJobInfo(
+                new JobInfo.Builder(id, service).setPersisted(true).build(), uid,
+                null, UserHandle.getUserId(uid), namespace, null);
+        job.prepareLocked();
+        mJobStore.addForTesting(job);
+        return job;
     }
 
     private Clock getAdvancedClock(Clock clock, long incrementMs) {

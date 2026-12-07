@@ -4802,6 +4802,10 @@
     <!-- The length of grace period after user becomes background user -->
     <integer name="config_jobSchedulerUserGracePeriod">60000</integer>
 
+    <!-- Persisted default-namespace jobs left by packages removed in a product update.
+         Each item is flattenedComponent,userId,jobId. Empty by default; do not translate. -->
+    <string-array name="config_jobSchedulerOrphanedJobsToRemove" translatable="false" />
+
     <!-- If true, all guest users created on the device will be ephemeral. -->
     <bool name="config_guestUserEphemeral">false</bool>
 
@@ -8018,6 +8022,9 @@
 
     <!-- The package name of the allowlist provider service -->
     <string name="config_allowlistProviderServicePackage" />
+
+    <!-- Default for the privileged Axion memory policy override on this product. -->
+    <bool name="config_axMemoryPolicyEnabledByDefault">false</bool>
 
     <!-- Whether PersonalContextManagerService is enabled on this device -->
     <bool name="config_enablePersonalContextManagerService">false</bool>

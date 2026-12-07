@@ -1315,6 +1315,11 @@ public class AppProfiler {
         return mLastMemoryLevel;
     }
 
+    @MemFactor int getPsiMemoryLevel() {
+        return mLowMemDetector != null && mLowMemDetector.isAvailable()
+                ? mLowMemDetector.getMemFactor() : ADJ_MEM_FACTOR_NOTHING;
+    }
+
     @GuardedBy("mService")
     boolean isLastMemoryLevelNormal() {
         if (mMemFactorOverride != ADJ_MEM_FACTOR_NOTHING) {

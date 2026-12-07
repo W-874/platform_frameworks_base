@@ -126,6 +126,7 @@ import android.util.SparseSetArray;
 import android.util.TimeUtils;
 import android.util.proto.ProtoOutputStream;
 
+import com.android.internal.R;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.internal.os.SomeArgs;
@@ -2458,6 +2459,50 @@ public class JobSchedulerService extends com.android.server.SystemService
     }
 
     @VisibleForTesting
+    void cancelConfiguredOrphanedJobs(String[] rules) {
+        for (String rule : rules) {
+            final String[] fields = rule.split(",", -1);
+            final ComponentName service = fields.length == 3
+                    ? ComponentName.unflattenFromString(fields[0]) : null;
+            if (service == null) {
+                Slog.w(TAG, "Invalid orphaned job migration entry");
+                continue;
+            }
+            final int userId;
+            final int jobId;
+            try {
+                userId = Integer.parseInt(fields[1]);
+                jobId = Integer.parseInt(fields[2]);
+            } catch (NumberFormatException e) {
+                Slog.w(TAG, "Invalid orphaned job migration user or job ID");
+                continue;
+            }
+            if (userId < 0) {
+                Slog.w(TAG, "Orphaned job migration requires a concrete user ID");
+                continue;
+            }
+
+            final String packageName = service.getPackageName();
+            // Global package state survives user lock, disablement and unmounted volumes.
+            if (mLocalPM.getPackageStateInternal(packageName) != null) {
+                continue;
+            }
+            synchronized (mLock) {
+                mJobs.forEachJob(job -> job.isPersisted()
+                                && job.getJobId() == jobId
+                                && job.getNamespace() == null
+                                && job.getUserId() == userId
+                                && job.getUid() == job.getSourceUid()
+                                && service.equals(job.getServiceComponent())
+                                && packageName.equals(job.getSourcePackageName()),
+                        job -> cancelJobImplLocked(job, null, JobParameters.STOP_REASON_USER,
+                                JobParameters.INTERNAL_STOP_REASON_UNINSTALL,
+                                "configured orphaned job migration"));
+            }
+        }
+    }
+
+    @VisibleForTesting
     void cancelJobsForPackageAndUidLocked(String pkgName, int pkgUid, int pccUid,
             boolean includeSchedulingApp, boolean includeSourceApp,
             @JobParameters.StopReason int reason, int internalReasonCode, String debugReason) {
@@ -3147,6 +3192,8 @@ public class JobSchedulerService extends com.android.server.SystemService
 
             // Remove any jobs that are not associated with any of the current users.
             cancelJobsForNonExistentUsers();
+            cancelConfiguredOrphanedJobs(getContext().getResources().getStringArray(
+                    R.array.config_jobSchedulerOrphanedJobsToRemove));
 
             for (int i = mJobRestrictions.size() - 1; i >= 0; i--) {
                 mJobRestrictions.get(i).onSystemServicesReady();

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["frameworks_base_license"],
+}
+
+// A Binder extension, not a separately registered HAL service.
+aidl_interface {
+    name: "uwu-owned-power-lease",
+    owner: "uwuaosp",
+    vendor_available: true,
+    srcs: ["org/uwuaosp/hardware/power/lease/*.aidl"],
+    stability: "vintf",
+    frozen: true,
+    versions_with_info: [{version: "1", imports: []}],
+    backend: {
+        cpp: {enabled: false},
+        java: {platform_apis: true},
+        rust: {enabled: false},
+    },
+}

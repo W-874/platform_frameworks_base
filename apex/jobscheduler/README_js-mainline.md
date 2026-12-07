@@ -18,3 +18,13 @@ as of http://ag/9145619.
   put on the device and loaded by Zygote.
 
 The current structure is *not* the final design.
+
+## Downstream OTA migration
+
+Products replacing an app can list its obsolete persisted jobs in the
+`config_jobSchedulerOrphanedJobsToRemove` framework resource. Each entry is
+`package/class,userId,jobId`; only persisted jobs in the default namespace
+that the specified app scheduled for itself match. The list defaults to empty.
+At boot, JobScheduler cancels a matching job only if PackageManager no longer
+has any state for its package. JobStore writes the cancellation to disk. This
+does not remove jobs whose service is temporarily unavailable.

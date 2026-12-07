@@ -27,6 +27,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Resources;
+import android.hardware.SensorManager;
 import android.hardware.display.AmbientDisplayConfiguration;
 import android.os.SystemClock;
 import android.os.UserHandle;
@@ -43,17 +45,20 @@ import com.android.internal.logging.UiEvent;
 import com.android.internal.logging.UiEventLogger;
 import com.android.systemui.biometrics.AuthController;
 import com.android.systemui.broadcast.BroadcastDispatcher;
+import com.android.systemui.dagger.qualifiers.Main;
 import com.android.systemui.dock.DockManager;
 import com.android.systemui.doze.DozeMachine.State;
 import com.android.systemui.doze.dagger.DozeScope;
 import com.android.systemui.keyguard.shared.model.FingerprintAuthenticationStatus;
 import com.android.systemui.log.SessionTracker;
+import com.android.systemui.res.R;
 import com.android.systemui.settings.UserTracker;
 import com.android.systemui.statusbar.phone.DozeParameters;
 import com.android.systemui.statusbar.policy.DevicePostureController;
 import com.android.systemui.statusbar.policy.KeyguardStateController;
 import com.android.systemui.user.domain.interactor.SelectedUserInteractor;
 import com.android.systemui.util.Assert;
+import com.android.systemui.util.concurrency.DelayableExecutor;
 import com.android.systemui.util.sensors.ActivityDetectionProximitySensor;
 import com.android.systemui.util.sensors.AsyncSensorManager;
 import com.android.systemui.util.sensors.ProximityCheck;
@@ -97,6 +102,8 @@ public class DozeTriggers implements DozeMachine.Part {
     private final DozeParameters mDozeParameters;
     private final AsyncSensorManager mSensorManager;
     private final WakeLock mWakeLock;
+    @Nullable private final DozePickupTiltCheck mPickupTiltCheck;
+    private int mPickupUserId;
     private final boolean mAllowPulseTriggers;
     private final TriggerReceiver mBroadcastReceiver = new TriggerReceiver();
     private final DockEventListener mDockEventListener = new DockEventListener();
@@ -122,6 +129,10 @@ public class DozeTriggers implements DozeMachine.Part {
             new UserTracker.Callback() {
                 @Override
                 public void onUserChanged(int newUser, @NonNull Context userContext) {
+                    if (mPickupTiltCheck != null) {
+                        mPickupTiltCheck.setListening(false);
+                        mPickupUserId = newUser;
+                    }
                     mDozeSensors.onUserSwitched();
                 }
             };
@@ -201,6 +212,7 @@ public class DozeTriggers implements DozeMachine.Part {
     public DozeTriggers(Context context, DozeHost dozeHost,
             AmbientDisplayConfiguration config,
             DozeParameters dozeParameters, AsyncSensorManager sensorManager,
+            SensorManager platformSensorManager,
             WakeLock wakeLock, DockManager dockManager,
             @ActivityDetectionProximitySensor ProximitySensor proximitySensor,
             @ActivityDetectionProximitySensor ProximityCheck proxCheck,
@@ -211,19 +223,31 @@ public class DozeTriggers implements DozeMachine.Part {
             KeyguardStateController keyguardStateController,
             DevicePostureController devicePostureController,
             UserTracker userTracker,
-            SelectedUserInteractor selectedUserInteractor) {
+            SelectedUserInteractor selectedUserInteractor,
+            @Main DelayableExecutor mainExecutor,
+            com.android.systemui.util.time.SystemClock clock) {
         mContext = context;
         mDozeHost = dozeHost;
         mConfig = config;
         mDozeParameters = dozeParameters;
         mSensorManager = sensorManager;
         mWakeLock = wakeLock;
+        var res = context.getResources();
+        mPickupTiltCheck = res.getBoolean(R.bool.doze_pickup_motion_history)
+                ? new DozePickupTiltCheck(platformSensorManager, mainExecutor, wakeLock, clock,
+                        res.getInteger(R.integer.doze_pickup_history_hz),
+                        res.getInteger(R.integer.doze_pickup_batch_ms),
+                        res.getInteger(R.integer.doze_pickup_tilt_degrees),
+                        res.getInteger(R.integer.doze_pickup_acceleration_mm_s2) / 1000f,
+                        pickupProximityThreshold(res),
+                        this::onPickupConfirmed) : null;
         mAllowPulseTriggers = true;
         mSessionTracker = sessionTracker;
 
         mDozeSensors = new DozeSensors(mContext.getResources(), mSensorManager, dozeParameters,
                 config, wakeLock, this::onSensor, this::onProximityFar, dozeLog, proximitySensor,
-                secureSettings, authController, devicePostureController, selectedUserInteractor);
+                secureSettings, authController, devicePostureController, selectedUserInteractor,
+                mPickupTiltCheck);
         mDockManager = dockManager;
         mProxCheck = proxCheck;
         mDozeLog = dozeLog;
@@ -232,7 +256,17 @@ public class DozeTriggers implements DozeMachine.Part {
         mUiEventLogger = uiEventLogger;
         mKeyguardStateController = keyguardStateController;
         mUserTracker = userTracker;
+        mPickupUserId = userTracker.getUserId();
         mSelectedUserInteractor = selectedUserInteractor;
+    }
+
+    private static float pickupProximityThreshold(Resources resources) {
+        try {
+            return resources.getFloat(R.dimen.proximity_sensor_threshold);
+        } catch (Resources.NotFoundException e) {
+            // No calibrated threshold; use the registered sensor's reported range.
+            return Float.POSITIVE_INFINITY;
+        }
     }
 
     @Override
@@ -242,6 +276,7 @@ public class DozeTriggers implements DozeMachine.Part {
 
     @Override
     public void destroy() {
+        mDozeSensors.setPickupDozeState(false);
         mDozeSensors.destroy();
         mProxCheck.destroy();
     }
@@ -342,11 +377,11 @@ public class DozeTriggers implements DozeMachine.Part {
                     mDozeHost.onSlpiTap(screenX, screenY);
                     gentleWakeUp(pulseReason);
                 } else if (isPickup) {
-                    if (shouldDropPickupEvent())  {
+                    if (shouldDropPickupEvent()) {
                         mDozeLog.traceSensorEventDropped(pulseReason, "keyguard occluded");
-                        return;
+                    } else {
+                        gentleWakeUp(pulseReason);
                     }
-                    gentleWakeUp(pulseReason);
                 } else if (isUdfpsLongPress) {
                     if (canPulse(mMachine.getState(), true)) {
                         mDozeLog.d("updfsLongPress - setting aodInterruptRunnable to run when "
@@ -376,22 +411,39 @@ public class DozeTriggers implements DozeMachine.Part {
         }
     }
 
+    @VisibleForTesting
+    void onPickupConfirmed() {
+        int user = mSelectedUserInteractor.getSelectedUserId();
+        // The tracker changes before the main-thread user callback resets sensor history.
+        if (user == mPickupUserId && user == mUserTracker.getUserId()
+                && !mMachine.isExecutingTransition() && canPulse(mMachine.getState(), true)
+                && !shouldDropPickupEvent() && !mDozeHost.isPulsingBlocked()
+                && mConfig.enabled(user) && mConfig.pickupGestureEnabled(user)
+                && !Boolean.TRUE.equals(mDozeSensors.isProximityCurrentlyNear())) {
+            gentleWakeUp(DozeLog.REASON_SENSOR_PICKUP, user);
+        }
+    }
+
     private boolean shouldDropPickupEvent() {
         return mKeyguardStateController.isOccluded();
     }
 
-    private boolean dozeInsteadOfWake(@DozeLog.Reason int reason) {
+    private boolean dozeInsteadOfWake(@DozeLog.Reason int reason, int userId) {
         switch (reason) {
             case DozeLog.REASON_SENSOR_PICKUP:
-                return mConfig.pickupGestureAmbient(UserHandle.USER_CURRENT);
+                return mConfig.pickupGestureAmbient(userId);
             case DozeLog.REASON_SENSOR_TAP:
-                return mConfig.tapGestureAmbient(UserHandle.USER_CURRENT);
+                return mConfig.tapGestureAmbient(userId);
         }
         return false;
     }
 
     private void gentleWakeUp(@DozeLog.Reason int reason) {
-        if (dozeInsteadOfWake(reason)) {
+        gentleWakeUp(reason, UserHandle.USER_CURRENT);
+    }
+
+    private void gentleWakeUp(@DozeLog.Reason int reason, int userId) {
+        if (dozeInsteadOfWake(reason, userId)) {
             requestPulse(reason, true, null);
             return;
         }
@@ -477,6 +529,7 @@ public class DozeTriggers implements DozeMachine.Part {
 
     @Override
     public void transitionTo(DozeMachine.State oldState, DozeMachine.State newState) {
+        mDozeSensors.setPickupDozeState(canPulse(newState, true));
         if (oldState == DOZE_SUSPEND_TRIGGERS && (newState != FINISH
                 && newState != UNINITIALIZED)) {
             // Register callbacks that were unregistered when we switched to
@@ -539,6 +592,9 @@ public class DozeTriggers implements DozeMachine.Part {
     }
 
     private void registerCallbacks() {
+        if (mPickupTiltCheck != null) {
+            mPickupUserId = mUserTracker.getUserId();
+        }
         mBroadcastReceiver.register(mBroadcastDispatcher);
         mDockManager.addListener(mDockEventListener);
         mDozeHost.addCallback(mHostCallback);
@@ -710,6 +766,7 @@ public class DozeTriggers implements DozeMachine.Part {
         pw.println(Formatter.formatShortElapsedTime(mContext, mNotificationPulseTime));
 
         pw.println(" DozeHost#isPulsePending=" + mDozeHost.isPulsePending());
+        if (mPickupTiltCheck != null) mPickupTiltCheck.dump(pw);
         pw.println("DozeSensors:");
         IndentingPrintWriter idpw = new IndentingPrintWriter(pw);
         idpw.increaseIndent();

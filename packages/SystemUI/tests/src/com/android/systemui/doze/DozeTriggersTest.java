@@ -118,7 +118,8 @@ public class DozeTriggersTest extends SysuiTestCase {
     private FakeSensorManager mSensors;
     private Sensor mTapSensor;
     private FakeProximitySensor mProximitySensor;
-    private final FakeExecutor mExecutor = new FakeExecutor(new FakeSystemClock());
+    private final FakeSystemClock mClock = new FakeSystemClock();
+    private final FakeExecutor mExecutor = new FakeExecutor(mClock);
 
     @Before
     public void setUp() throws Exception {
@@ -150,10 +151,10 @@ public class DozeTriggersTest extends SysuiTestCase {
         mProximitySensor = new FakeProximitySensor(thresholdSensor,  null, mExecutor);
 
         mTriggers = new DozeTriggers(mContext, mHost, config, dozeParameters,
-                asyncSensorManager, wakeLock, mDockManager, mProximitySensor,
+                asyncSensorManager, mSensors, wakeLock, mDockManager, mProximitySensor,
                 mProximityCheck, mDozeLog, mBroadcastDispatcher, new FakeSettings(),
                 mAuthController, mUiEventLogger, mSessionTracker, mKeyguardStateController,
-                mDevicePostureController, mUserTracker, mSelectedUserInteractor);
+                mDevicePostureController, mUserTracker, mSelectedUserInteractor, mExecutor, mClock);
         mTriggers.setDozeMachine(mMachine);
         waitForSensorManager();
     }
@@ -357,7 +358,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE_PULSING);
 
         // WHEN quick pick up is triggered
-        mTriggers.onSensor(DozeLog.REASON_SENSOR_QUICK_PICKUP, 100, 100, null);
+        mTriggers.onSensor(DozeLog.REASON_SENSOR_QUICK_PICKUP, true, 100, 100, null);
 
         // THEN don't request pulse
         verify(mMachine, never()).requestPulse(anyInt());
@@ -369,7 +370,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE_PULSING_WITHOUT_UI);
 
         // WHEN quick pick up is triggered
-        mTriggers.onSensor(DozeLog.REASON_SENSOR_QUICK_PICKUP, 100, 100, null);
+        mTriggers.onSensor(DozeLog.REASON_SENSOR_QUICK_PICKUP, true, 100, 100, null);
 
         // THEN don't request pulse
         verify(mMachine, never()).requestPulse(anyInt());
@@ -381,7 +382,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE_PULSING_AUTH_UI);
 
         // WHEN udpfs longpress is triggered
-        mTriggers.onSensor(DozeLog.REASON_SENSOR_QUICK_PICKUP, 100, 100, null);
+        mTriggers.onSensor(DozeLog.REASON_SENSOR_QUICK_PICKUP, true, 100, 100, null);
 
         // THEN don't request pulse
         verify(mMachine, never()).requestPulse(anyInt());
@@ -393,7 +394,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE);
 
         // WHEN udfps longpress up is triggered
-        mTriggers.onSensor(DozeLog.REASON_SENSOR_UDFPS_LONG_PRESS, 100, 100, null);
+        mTriggers.onSensor(DozeLog.REASON_SENSOR_UDFPS_LONG_PRESS, true, 100, 100, null);
 
         // THEN request pulse
         verify(mMachine).requestPulse(DozeLog.REASON_SENSOR_UDFPS_LONG_PRESS);
@@ -405,7 +406,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE_PULSING_WITHOUT_UI);
 
         // WHEN udpfs longpress is triggered
-        mTriggers.onSensor(DozeLog.PULSE_REASON_SENSOR_LONG_PRESS, 100, 100, null);
+        mTriggers.onSensor(DozeLog.PULSE_REASON_SENSOR_LONG_PRESS, true, 100, 100, null);
 
         // THEN don't request pulse
         verify(mMachine, never()).requestPulse(anyInt());
@@ -417,7 +418,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE_PULSING_AUTH_UI);
 
         // WHEN udpfs longpress is triggered
-        mTriggers.onSensor(DozeLog.PULSE_REASON_SENSOR_LONG_PRESS, 100, 100, null);
+        mTriggers.onSensor(DozeLog.PULSE_REASON_SENSOR_LONG_PRESS, true, 100, 100, null);
 
         // THEN don't request pulse
         verify(mMachine, never()).requestPulse(anyInt());
@@ -429,7 +430,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE_PULSING);
 
         // WHEN quick pick up is triggered
-        mTriggers.onSensor(DozeLog.PULSE_REASON_SENSOR_LONG_PRESS, 100, 100, null);
+        mTriggers.onSensor(DozeLog.PULSE_REASON_SENSOR_LONG_PRESS, true, 100, 100, null);
 
         // THEN don't request pulse
         verify(mMachine, never()).requestPulse(anyInt());
@@ -558,6 +559,50 @@ public class DozeTriggersTest extends SysuiTestCase {
     }
 
     @Test
+    public void confirmedPickupUsesSelectedDisplayPolicy() {
+        when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE);
+        when(mConfig.enabled(anyInt())).thenReturn(true);
+        when(mConfig.pickupGestureEnabled(anyInt())).thenReturn(true);
+        when(mConfig.pickupGestureAmbient(0)).thenReturn(true);
+        mTriggers.onPickupConfirmed();
+        verify(mMachine).requestPulse(DozeLog.REASON_SENSOR_PICKUP);
+        verify(mMachine, never()).wakeUp(anyInt());
+
+        when(mConfig.pickupGestureAmbient(0)).thenReturn(false);
+        mTriggers.onPickupConfirmed();
+        verify(mMachine).wakeUp(DozeLog.REASON_SENSOR_PICKUP);
+    }
+
+    @Test
+    public void confirmationAfterOptOutOrFinishDoesNotWake() {
+        when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE);
+        when(mConfig.enabled(anyInt())).thenReturn(true);
+        when(mConfig.pickupGestureEnabled(anyInt())).thenReturn(false);
+        mTriggers.onPickupConfirmed();
+        when(mConfig.pickupGestureEnabled(anyInt())).thenReturn(true);
+        when(mMachine.getState()).thenReturn(DozeMachine.State.FINISH);
+        mTriggers.onPickupConfirmed();
+        verify(mMachine, never()).wakeUp(anyInt());
+        verify(mMachine, never()).requestPulse(anyInt());
+    }
+
+    @Test
+    public void pendingPickupCannotCrossUserSwitchBeforeCallback() {
+        when(mMachine.getState()).thenReturn(DozeMachine.State.DOZE);
+        when(mConfig.enabled(anyInt())).thenReturn(true);
+        when(mConfig.pickupGestureEnabled(anyInt())).thenReturn(true);
+
+        when(mUserTracker.getUserId()).thenReturn(10);
+        mTriggers.onPickupConfirmed();
+
+        when(mSelectedUserInteractor.getSelectedUserId()).thenReturn(10);
+        mTriggers.onPickupConfirmed();
+
+        verify(mMachine, never()).wakeUp(anyInt());
+        verify(mMachine, never()).requestPulse(anyInt());
+    }
+
+    @Test
     public void test_onSensor_tap() {
         mTriggers.onSensor(DozeLog.REASON_SENSOR_TAP, false, 100, 200, null);
 
@@ -635,7 +680,7 @@ public class DozeTriggersTest extends SysuiTestCase {
         when(mHost.isPulsePending()).thenReturn(false);
         when(mMachine.isExecutingTransition()).thenReturn(true);
 
-        mTriggers.onSensor(DozeLog.REASON_SENSOR_UDFPS_LONG_PRESS, 100, 100, null);
+        mTriggers.onSensor(DozeLog.REASON_SENSOR_UDFPS_LONG_PRESS, true, 100, 100, null);
 
         // THEN pulse is dropped
         verify(mDozeLog).tracePulseDropped(anyString(), eq(null));

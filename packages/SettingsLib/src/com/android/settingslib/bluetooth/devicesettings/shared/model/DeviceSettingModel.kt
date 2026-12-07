@@ -51,6 +51,7 @@ sealed interface DeviceSettingModel {
         val isActive: Boolean,
         val state: DeviceSettingStateModel.MultiTogglePreferenceState,
         val isAllowedChangingState: Boolean,
+        val showAsList: Boolean = false,
         val updateState: (DeviceSettingStateModel.MultiTogglePreferenceState) -> Unit
     ) : DeviceSettingModel
 

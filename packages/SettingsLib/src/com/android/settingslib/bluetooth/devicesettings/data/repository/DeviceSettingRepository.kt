@@ -37,6 +37,7 @@ import com.android.settingslib.bluetooth.devicesettings.DeviceSettingItem
 import com.android.settingslib.bluetooth.devicesettings.DeviceSettingPendingIntentAction
 import com.android.settingslib.bluetooth.devicesettings.DeviceSettingsConfig
 import com.android.settingslib.bluetooth.devicesettings.MultiTogglePreference
+import com.android.settingslib.bluetooth.devicesettings.DeviceSettingPreferenceState
 import com.android.settingslib.bluetooth.devicesettings.ToggleInfo
 import com.android.settingslib.bluetooth.devicesettings.shared.model.ButtonModel
 import com.android.settingslib.bluetooth.devicesettings.shared.model.DeviceSettingActionModel
@@ -52,9 +53,17 @@ import com.google.common.cache.CacheLoader
 import com.google.common.cache.LoadingCache
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Provides functionality to control bluetooth device settings. */
 interface DeviceSettingRepository {
@@ -63,6 +72,10 @@ interface DeviceSettingRepository {
         cachedDevice: CachedBluetoothDevice
     ): DeviceSettingConfigModel?
 
+    /** Emits each resolved layout. A null result requests the platform's default layout. */
+    fun observeDeviceSettingsConfig(cachedDevice: CachedBluetoothDevice): Flow<DeviceSettingConfigModel?> =
+        flow { emit(getDeviceSettingsConfig(cachedDevice)) }
+
     /** Gets device setting for the bluetooth device. */
     fun getDeviceSetting(
         cachedDevice: CachedBluetoothDevice,
@@ -70,37 +83,84 @@ interface DeviceSettingRepository {
     ): Flow<DeviceSettingModel?>
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class DeviceSettingRepositoryImpl(
     private val context: Context,
     private val coroutineScope: CoroutineScope,
     private val backgroundCoroutineContext: CoroutineContext,
 ) : DeviceSettingRepository {
-    private val connectionCache:
-            LoadingCache<CachedBluetoothDevice, DeviceSettingServiceConnection> =
+    private data class ConnectionKey(
+        val device: CachedBluetoothDevice,
+        val endpoint: DeviceSettingServiceConnection.EndPoint,
+    )
+
+    private val connectionCache: LoadingCache<ConnectionKey, DeviceSettingServiceConnection> =
         CacheBuilder.newBuilder()
             .weakValues()
-            .build(object : CacheLoader<CachedBluetoothDevice, DeviceSettingServiceConnection>() {
-                override fun load(
-                    cachedDevice: CachedBluetoothDevice
-                ): DeviceSettingServiceConnection = DeviceSettingServiceConnection(
-                    cachedDevice,
-                    context,
-                    coroutineScope,
-                    backgroundCoroutineContext,
-                )
+            .build(object : CacheLoader<ConnectionKey, DeviceSettingServiceConnection>() {
+                override fun load(key: ConnectionKey): DeviceSettingServiceConnection =
+                    DeviceSettingServiceConnection(
+                        key.device,
+                        context,
+                        coroutineScope,
+                        backgroundCoroutineContext,
+                        key.endpoint,
+                    )
             })
 
     override suspend fun getDeviceSettingsConfig(
         cachedDevice: CachedBluetoothDevice
-    ): DeviceSettingConfigModel? =
-        connectionCache.get(cachedDevice).getDeviceSettingsConfig()?.toModel()
+    ): DeviceSettingConfigModel? {
+        val endpoint = withContext(backgroundCoroutineContext) {
+            DeviceSettingServiceConnection.getConfigEndpoint(cachedDevice)
+        } ?: return null
+        return connectionCache.get(ConnectionKey(cachedDevice, endpoint.original)).let { connection ->
+            if (endpoint.allowsBtHelper) connection.observeConfigWithBtHelper().first()?.toModel()
+            else connection.getDeviceSettingsConfig()?.toModel()
+        }
+    }
+
+    override fun observeDeviceSettingsConfig(
+        cachedDevice: CachedBluetoothDevice,
+    ): Flow<DeviceSettingConfigModel?> = observeConfigEndpoint(cachedDevice)
+        .flatMapLatest { endpoint ->
+            if (endpoint == null) {
+                flowOf(null)
+            } else {
+                val connection = connectionCache.get(ConnectionKey(cachedDevice, endpoint.original))
+                if (endpoint.allowsBtHelper) connection.observeConfigWithBtHelper()
+                else flow { emit(connection.getDeviceSettingsConfig()) }
+            }
+        }
+        .map { it?.toModel() }
+        .distinctUntilChanged()
+
+    private fun observeConfigEndpoint(cachedDevice: CachedBluetoothDevice) =
+        DeviceSettingServiceConnection.observeConfigEndpoint(
+            context, cachedDevice, backgroundCoroutineContext,
+        )
 
     override fun getDeviceSetting(
         cachedDevice: CachedBluetoothDevice,
         settingId: Int,
-    ): Flow<DeviceSettingModel?> = connectionCache.get(cachedDevice).let { connection ->
-        connection.getDeviceSetting(settingId).map { it?.toModel(cachedDevice, connection) }
-    }
+    ): Flow<DeviceSettingModel?> =
+        observeConfigEndpoint(cachedDevice).flatMapLatest { endpoint ->
+            if (endpoint == null) {
+                flowOf(null)
+            } else {
+                val connection = connectionCache.get(ConnectionKey(cachedDevice, endpoint.original))
+                val settings = if (endpoint.allowsBtHelper) {
+                    connection.getDeviceSettingWithBtHelper(settingId)
+                } else {
+                    connection.getDeviceSetting(settingId)
+                }
+                val update: suspend (Int, DeviceSettingPreferenceState) -> Unit =
+                    if (endpoint.allowsBtHelper) connection::updateDeviceSettingsWithBtHelper
+                    else connection::updateDeviceSettings
+                settings.map { it?.toModel(cachedDevice, update) }
+                    .onStart { emit(null) }
+            }
+        }
 
     private fun DeviceSettingsConfig.toModel(): DeviceSettingConfigModel = DeviceSettingConfigModel(
         mainItems = getDeviceSettingLayout(mainContentItems, settingGroups),
@@ -116,11 +176,13 @@ class DeviceSettingRepositoryImpl(
                 if (groupIndex == null) {
                     items.flatMap { mayBeExpandItems(it) }
                 } else {
+                    val group = groups?.getOrNull(groupIndex)
                     listOf(
                         DeviceSettingConfigNodeModel.Group(
                             "GROUP_START_WITH_${items.first().settingId}",
-                            groups?.getOrNull(groupIndex)?.preferenceCategoryTitle,
+                            group?.preferenceCategoryTitle,
                             items.flatMap { mayBeExpandItems(it) },
+                            expandable = group?.extras?.getBoolean(DeviceSettingContract.GROUP_EXPANDABLE) == true,
                         )
                     )
                 }
@@ -191,7 +253,7 @@ class DeviceSettingRepositoryImpl(
 
     private fun DeviceSetting.toModel(
         cachedDevice: CachedBluetoothDevice,
-        connection: DeviceSettingServiceConnection,
+        update: suspend (Int, DeviceSettingPreferenceState) -> Unit,
     ): DeviceSettingModel = when (val pref = preference) {
         is ActionSwitchPreference -> DeviceSettingModel.ActionSwitchPreference(
             cachedDevice = cachedDevice,
@@ -206,9 +268,11 @@ class DeviceSettingRepositoryImpl(
             } else {
                 null
             },
-            updateState = { newState ->
-                coroutineScope.launch(backgroundCoroutineContext) {
-                    connection.updateDeviceSettings(settingId, newState.toParcelable())
+            updateState = pref.extras.getString(DeviceSettingContract.PREFERENCE_UPDATE_TOKEN).let { token ->
+                { newState: DeviceSettingStateModel.ActionSwitchPreferenceState ->
+                    coroutineScope.launch(backgroundCoroutineContext) {
+                        update(settingId, newState.toParcelable(token))
+                    }
                 }
             },
         )
@@ -221,9 +285,12 @@ class DeviceSettingRepositoryImpl(
             isAllowedChangingState = pref.isAllowedChangingState,
             isActive = pref.isActive,
             state = DeviceSettingStateModel.MultiTogglePreferenceState(pref.state),
-            updateState = { newState ->
-                coroutineScope.launch(backgroundCoroutineContext) {
-                    connection.updateDeviceSettings(settingId, newState.toParcelable())
+            showAsList = pref.extras.getBoolean(DeviceSettingContract.PREFERENCE_SHOW_AS_LIST),
+            updateState = pref.extras.getString(DeviceSettingContract.PREFERENCE_UPDATE_TOKEN).let { token ->
+                { newState: DeviceSettingStateModel.MultiTogglePreferenceState ->
+                    coroutineScope.launch(backgroundCoroutineContext) {
+                        update(settingId, newState.toParcelable(token))
+                    }
                 }
             },
         )

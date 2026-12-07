@@ -39,6 +39,7 @@ sealed interface DeviceSettingConfigNodeModel {
         val key: String,
         val preferenceCategoryTitle: String?,
         val children: List<Item>,
+        val expandable: Boolean = false,
     ) : DeviceSettingConfigNodeModel
 
     /** Models a device setting item in config. */

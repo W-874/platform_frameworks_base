@@ -25,7 +25,9 @@ import static android.provider.Settings.Global.DEVELOPMENT_WM_DISPLAY_SETTINGS_P
 import static androidx.test.platform.app.InstrumentationRegistry.getInstrumentation;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
@@ -34,6 +36,8 @@ import static org.mockito.Mockito.verify;
 
 import android.content.ContentResolver;
 import android.net.Uri;
+import android.os.Binder;
+import android.os.Process;
 import android.platform.test.annotations.Presubmit;
 import android.provider.Settings;
 
@@ -43,6 +47,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 
+import java.io.FileDescriptor;
 import java.util.List;
 
 /**
@@ -55,6 +60,18 @@ import java.util.List;
 @SmallTest
 @RunWith(WindowTestRunner.class)
 public class WindowManagerSettingsTests extends WindowTestsBase {
+
+    @Test
+    public void disableBlur_rejectsNonShellCallerBeforeWriting() {
+        final int callingUid = Binder.getCallingUid();
+        assumeTrue(callingUid != Process.ROOT_UID && callingUid != Process.SHELL_UID);
+        final WindowManagerShellCommand command = new WindowManagerShellCommand(mWm);
+        command.init(mWm, FileDescriptor.in, FileDescriptor.out, FileDescriptor.err,
+                new String[]{"disable-blur", "1"}, 1);
+
+        assertThrows(SecurityException.class, () -> command.onCommand("disable-blur"));
+        assertEquals(callingUid, Binder.getCallingUid());
+    }
 
     @Test
     public void testForceDesktopModeOnExternalDisplays() {

@@ -16,6 +16,7 @@
 
 package com.android.server.wm;
 
+import static android.Manifest.permission.WRITE_SECURE_SETTINGS;
 import static android.app.ActivityTaskManager.INVALID_TASK_ID;
 import static android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM;
 import static android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN;
@@ -42,7 +43,9 @@ import android.content.res.Resources.NotFoundException;
 import android.graphics.Color;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.os.Binder;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.os.RemoteException;
 import android.os.ShellCommand;
 import android.os.UserHandle;
@@ -276,10 +279,19 @@ public class WindowManagerShellCommand extends ShellCommand {
                 return -1;
         }
 
-        Settings.Global.putInt(mInternal.mContext.getContentResolver(),
-                Settings.Global.DISABLE_WINDOW_BLURS, disableBlur ? 1 : 0);
+        final int callingUid = Binder.getCallingUid();
+        if (callingUid != Process.SHELL_UID && callingUid != Process.ROOT_UID) {
+            throw new SecurityException("Only shell and root can change window blur with wm");
+        }
+        mInternal.mContext.enforceCallingPermission(WRITE_SECURE_SETTINGS, "wm disable-blur");
 
-        return 0;
+        final long identity = Binder.clearCallingIdentity();
+        try {
+            return Settings.Global.putInt(mInternal.mContext.getContentResolver(),
+                    Settings.Global.DISABLE_WINDOW_BLURS, disableBlur ? 1 : 0) ? 0 : -1;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
     }
 
     private int runResetFreezeRecentTaskListReordering(PrintWriter pw) throws RemoteException {

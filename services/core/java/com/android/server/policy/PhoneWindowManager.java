@@ -4862,6 +4862,17 @@ public class PhoneWindowManager implements WindowManagerPolicy {
 
         // Handle special keys.
         switch (keyCode) {
+            case KEYCODE_HOME: {
+                // A virtual Home key can report a press even while the display is asleep.
+                // Keep feedback for Home presses that can interact with or wake the display.
+                final boolean targetsDefaultDisplay =
+                        displayId == DEFAULT_DISPLAY || displayId == INVALID_DISPLAY;
+                final boolean homeDisplayInteractive =
+                        targetsDefaultDisplay ? interactiveAndAwake : interactive;
+                useHapticFeedback &= homeDisplayInteractive || isWakeKey;
+                break;
+            }
+
             case KeyEvent.KEYCODE_BACK: {
                 notifyKeyGestureCompletedOnActionUp(event,
                         KeyGestureEvent.KEY_GESTURE_TYPE_BACK);

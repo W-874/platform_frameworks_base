@@ -18,13 +18,22 @@ package com.android.server.policy;
 
 import static android.bluetooth.BluetoothHidHost.ACTION_CONNECTION_STATE_CHANGED;
 import static android.content.pm.PackageManager.PERMISSION_GRANTED;
+import static android.os.VibrationAttributes.USAGE_UNKNOWN;
 import static android.view.Display.DEFAULT_DISPLAY;
 import static android.view.Display.DEFAULT_DISPLAY_GROUP;
+import static android.view.Display.STATE_DOZE;
+import static android.view.Display.STATE_OFF;
+import static android.view.Display.STATE_ON;
+import static android.view.HapticFeedbackConstants.VIRTUAL_KEY;
 import static android.view.KeyEvent.ACTION_DOWN;
+import static android.view.KeyEvent.KEYCODE_HOME;
 import static android.view.KeyEvent.KEYCODE_POWER;
 import static android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
 import static android.view.WindowManager.LayoutParams.TYPE_WALLPAPER;
 import static android.view.WindowManagerGlobal.ADD_OKAY;
+import static android.view.WindowManagerPolicyConstants.FLAG_INTERACTIVE;
+import static android.view.WindowManagerPolicyConstants.FLAG_VIRTUAL;
+import static android.view.WindowManagerPolicyConstants.FLAG_WAKE;
 
 import static androidx.test.platform.app.InstrumentationRegistry.getInstrumentation;
 
@@ -82,6 +91,7 @@ import android.os.PowerManager;
 import android.os.PowerManagerInternal;
 import android.os.SystemProperties;
 import android.os.UserHandle;
+import android.os.Vibrator;
 import android.platform.test.annotations.DisableFlags;
 import android.platform.test.annotations.EnableFlags;
 import android.platform.test.annotations.Presubmit;
@@ -176,6 +186,8 @@ public class PhoneWindowManagerTests {
 
     @Mock
     private PowerManager mPowerManager;
+    @Mock
+    private Vibrator mVibrator;
     @Mock
     private DisplayPolicy mDisplayPolicy;
     @Mock
@@ -609,6 +621,80 @@ public class PhoneWindowManagerTests {
                 List.of(KeyGestureEvent.KEY_GESTURE_TYPE_ALL_APPS,
                         KeyGestureEvent.KEY_GESTURE_TYPE_RECENT_APPS,
                         KeyGestureEvent.KEY_GESTURE_TYPE_RECENT_APPS_SWITCHER));
+    }
+
+    @Test
+    public void testVirtualHomeKey_dozingWithoutWake_doesNotVibrate() {
+        final KeyEvent event = prepareVirtualHomeKey(STATE_DOZE, /* defaultDisplayAwake= */ false);
+        when(mKeyguardServiceDelegate.isShowing()).thenReturn(true);
+
+        mPhoneWindowManager.interceptKeyBeforeQueueing(event, FLAG_VIRTUAL);
+
+        verify(mVibrator, never()).performHapticFeedback(
+                eq(VIRTUAL_KEY), anyInt(), anyString(), anyInt(), anyInt());
+        verify(mWindowWakeUpPolicy, never()).wakeUpFromKey(
+                anyInt(), eq(event.getEventTime()), eq(KEYCODE_HOME), anyBoolean(), anyInt());
+    }
+
+    @Test
+    public void testVirtualHomeKey_defaultDisplayAsleep_doesNotVibrateWithInteractiveFlag() {
+        final KeyEvent event = prepareVirtualHomeKey(STATE_OFF, /* defaultDisplayAwake= */ false);
+        event.setDisplayId(Display.INVALID_DISPLAY);
+
+        mPhoneWindowManager.interceptKeyBeforeQueueing(event, FLAG_VIRTUAL | FLAG_INTERACTIVE);
+
+        verify(mVibrator, never()).performHapticFeedback(
+                eq(VIRTUAL_KEY), anyInt(), anyString(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void testVirtualHomeKey_interactiveDefaultDisplay_vibrates() {
+        final KeyEvent event = prepareVirtualHomeKey(STATE_ON, /* defaultDisplayAwake= */ true);
+
+        mPhoneWindowManager.interceptKeyBeforeQueueing(event, FLAG_VIRTUAL | FLAG_INTERACTIVE);
+
+        verify(mVibrator).performHapticFeedback(
+                VIRTUAL_KEY, USAGE_UNKNOWN, "Virtual Key - Press", 0, 0);
+    }
+
+    @Test
+    public void testVirtualHomeKey_interactiveSecondaryDisplay_vibrates() {
+        final KeyEvent event = prepareVirtualHomeKey(STATE_OFF, /* defaultDisplayAwake= */ false);
+        final int secondaryDisplayId = 2;
+        event.setDisplayId(secondaryDisplayId);
+        mPhoneWindowManager.setTopFocusedDisplay(secondaryDisplayId);
+
+        mPhoneWindowManager.interceptKeyBeforeQueueing(event, FLAG_VIRTUAL | FLAG_INTERACTIVE);
+
+        verify(mVibrator).performHapticFeedback(
+                VIRTUAL_KEY, USAGE_UNKNOWN, "Virtual Key - Press", 0, 0);
+    }
+
+    @Test
+    public void testVirtualHomeKey_wakeKey_vibratesAndRequestsWake() {
+        final KeyEvent event = prepareVirtualHomeKey(STATE_OFF, /* defaultDisplayAwake= */ false);
+
+        mPhoneWindowManager.interceptKeyBeforeQueueing(event, FLAG_VIRTUAL | FLAG_WAKE);
+
+        verify(mVibrator).performHapticFeedback(
+                VIRTUAL_KEY, USAGE_UNKNOWN, "Virtual Key - Press", 0, 0);
+        verify(mWindowWakeUpPolicy).wakeUpFromKey(
+                DEFAULT_DISPLAY, event.getEventTime(), KEYCODE_HOME, true, event.getFlags());
+    }
+
+    private KeyEvent prepareVirtualHomeKey(int defaultDisplayState, boolean defaultDisplayAwake) {
+        initPhoneWindowManager();
+        mPhoneWindowManager.mSystemBooted = true;
+        mPhoneWindowManager.mVibrator = mVibrator;
+        mPhoneWindowManager.mDefaultDisplay = mock(Display.class);
+        when(mPhoneWindowManager.mDefaultDisplay.getState()).thenReturn(defaultDisplayState);
+        when(mDisplayPolicy.isAwake()).thenReturn(defaultDisplayAwake);
+        mPhoneWindowManager.setTopFocusedDisplay(DEFAULT_DISPLAY);
+        final KeyEvent event = new KeyEvent(100L, 100L, ACTION_DOWN, KEYCODE_HOME, /* repeat= */ 0,
+                /* metaState= */ 0, /* deviceId= */ 2, /* scancode= */ 102,
+                KeyEvent.FLAG_VIRTUAL_HARD_KEY);
+        event.setDisplayId(DEFAULT_DISPLAY);
+        return event;
     }
 
     @Test
